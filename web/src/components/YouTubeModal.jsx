@@ -9,44 +9,58 @@ import {
   Play, Clipboard, Search
 } from 'lucide-react';
 
+import NamingModeControl from './NamingModeControl';
+import SendTitleToggle from './SendTitleToggle';
+
 export default function YouTubeModal(props) {
   const {
     showYtModal, setShowYtModal, ytCookiesStatus, handleQuickPasteCookiesFromClipboard,
     setShowCookiePasteModal, ytCookieFileInputRef, handleDeleteCookies, handleUploadCookieFile,
     showCookieGuide, setShowCookieGuide, ytBatchTab, setYtBatchTab, ytHistoryList,
-    ytCodePrefix, handleUpdatePrefix, parseYtUrls, ytUrl, setYtUrl, ytDupCheck,
+    ytCodePrefix, handleUpdatePrefix, config, updateCfg, onSwitchNamingMode, parseYtUrls, ytUrl, setYtUrl, ytDupCheck,
     copyAssetCode, ytCopiedAssetCode, ytMode, setYtMode,
     ytStatus, handleAnalyzeYouTube, ytBatchText,
     setYtBatchText, ytBatchBusy, handleBatchAddYouTube, ytHistorySearch, setYtHistorySearch,
     ytHistoryMeta, fetchYtHistory, ytHistoryLoading, ytCopiedCode, setYtCopiedCode,
-    ytError, ytInfo, ytCandidates, ytDownloadAllBusy, handleDownloadAllYtCandidates,
+    ytError, ytInfo, ytCandidates, ytDownloadAllBusy, ytDownloadAllProg,
+    handleDownloadAllYtCandidates, stopDownloadAllYtCandidates,
     ytDownloadedSet, ytDownloadingMap, ytDownloadErrors, handleDownloadYtCandidate,
-    showCookiePasteModal, cookieInputText, setCookieInputText, handleSaveCookieText
+    showCookiePasteModal, cookieInputText, setCookieInputText, handleSaveCookieText,
+    onNotify,
   } = props;
   const [batchLookupCopiedTag, setBatchLookupCopiedTag] = useState('');
+
+  // Dedupe: one video matched by several Đông codes shows up as several rows.
+  const allBaseCodes = [...new Set(ytHistoryList.map(r => r.asset_code).filter(Boolean))];
+  const allDongCodes = [...new Set(
+    ytHistoryList
+      .flatMap(r => [r.matched_code, ...(Array.isArray(r.dong_codes) ? r.dong_codes : [])])
+      .filter(Boolean)
+  )];
+
     if (!showYtModal) return null;
     return (
-      <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4 animate-in fade-in duration-200">
-        <div className="bg-[#0f111c] border border-gray-800 rounded-2xl w-full max-w-3xl max-h-[90vh] flex flex-col shadow-2xl overflow-hidden">
+      <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
+        <div className="bg-[#12151f] border border-[#252b3d] rounded-2xl w-full max-w-3xl max-h-[90vh] flex flex-col shadow-2xl overflow-hidden">
           {/* Header */}
-          <div className="px-5 py-4 border-b border-gray-800/80 flex items-center justify-between bg-gradient-to-r from-red-950/30 to-indigo-950/20">
-            <div className="flex items-center gap-2.5">
-              <div className="w-8 h-8 rounded-xl bg-red-600/20 border border-red-500/30 flex items-center justify-center">
+          <div className="px-5 py-4 border-b border-[#252b3d] flex items-center justify-between bg-[#0e1017]">
+            <div className="flex items-center gap-3">
+              <div className="w-9 h-9 rounded-xl bg-red-600/20 border border-red-500/30 flex items-center justify-center">
                 <Youtube className="w-4 h-4 text-red-500" />
               </div>
               <div>
                 <h3 className="text-sm font-bold text-white flex items-center gap-2">
                   Phân Tích Video YouTube Trực Tiếp
-                  <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-indigo-500/20 text-indigo-300 border border-indigo-500/30">Gemini Visual AI</span>
+                  <span className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-indigo-500/15 text-indigo-300 border border-indigo-500/30">Gemini Visual AI</span>
                 </h3>
-                <p className="text-[11px] text-gray-400 mt-0.5">
-                  Không cần tải video về máy — Gemini soi trực tiếp hình ảnh &amp; âm thanh trên Google Cloud, chỉ tải lát cắt hay vào Studio
+                <p className="text-xs text-slate-400 mt-0.5">
+                  Gemini xem trực tiếp từ Google Cloud và chỉ tải các lát cắt nổi bật vào Studio
                 </p>
               </div>
             </div>
             <button
               onClick={() => setShowYtModal(false)}
-              className="p-1.5 rounded-lg text-gray-400 hover:text-white hover:bg-gray-800/60 transition"
+              className="p-2 rounded-lg text-slate-400 hover:text-white hover:bg-[#181c29] transition-colors"
             >
               <X className="w-4 h-4" />
             </button>
@@ -213,42 +227,37 @@ export default function YouTubeModal(props) {
               /* ── Batch YouTube Import Tab ── */
               <div className="space-y-4 pt-1 animate-in fade-in duration-150">
                 <div className="space-y-1.5">
-                  <div className="flex items-center justify-between">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
                     <label className="text-xs font-semibold text-gray-200 flex items-center gap-1.5">
                       <span>Dán danh sách link YouTube (Mỗi dòng 1 link hoặc cách nhau bằng dấu phẩy)</span>
                     </label>
-                    <div className="flex items-center gap-2.5">
-                      <div className="flex items-center gap-1.5 bg-black/40 border border-gray-700/80 px-2 py-0.5 rounded-lg">
-                        <span className="text-[10px] text-gray-400 font-medium">Tiền tố mã:</span>
-                        <input
-                          type="text"
-                          value={ytCodePrefix}
-                          onChange={e => handleUpdatePrefix(e.target.value)}
-                          placeholder="COP"
-                          maxLength={8}
-                          className="w-14 bg-black/60 border border-gray-600 rounded px-1.5 py-0.5 text-center font-mono font-bold text-indigo-300 text-[11px] uppercase focus:outline-none focus:border-indigo-400 transition"
-                          title="Tùy chỉnh tiền tố mã định danh cho toàn bộ danh sách nhập (VD: COP, VID, CAM...)"
-                        />
-                      </div>
-                      <button
-                        type="button"
-                        onClick={async () => {
-                          try {
-                            const text = await navigator.clipboard.readText();
-                            if (text) {
-                              setYtBatchText(prev => prev ? `${prev}\n${text}` : text);
-                            }
-                          } catch (err) {
-                            alert('Trình duyệt chưa cấp quyền đọc Clipboard.');
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        try {
+                          const text = await navigator.clipboard.readText();
+                          if (text) {
+                            setYtBatchText(prev => prev ? `${prev}\n${text}` : text);
                           }
-                        }}
-                        className="text-[11px] text-indigo-400 hover:text-indigo-300 font-semibold flex items-center gap-1"
-                      >
-                        <Clipboard className="w-3 h-3" />
-                        <span>Dán link từ Clipboard</span>
-                      </button>
-                    </div>
+                        } catch (err) {
+                          onNotify?.('Trình duyệt chưa cấp quyền đọc Clipboard.', 'warning');
+                        }
+                      }}
+                      className="text-[11px] text-indigo-400 hover:text-indigo-300 font-semibold flex items-center gap-1"
+                    >
+                      <Clipboard className="w-3 h-3" />
+                      <span>Dán link từ Clipboard</span>
+                    </button>
                   </div>
+                  <NamingModeControl
+                    variant="modal"
+                    config={config}
+                    updateCfg={updateCfg}
+                    ytCodePrefix={ytCodePrefix}
+                    handleUpdatePrefix={handleUpdatePrefix}
+                    onSwitchNamingMode={onSwitchNamingMode}
+                  />
+                  <SendTitleToggle config={config} updateCfg={updateCfg} />
                   <textarea
                     value={ytBatchText}
                     onChange={e => setYtBatchText(e.target.value)}
@@ -280,7 +289,7 @@ export default function YouTubeModal(props) {
                 {/* Mode selection for batch */}
                 <div className="bg-gray-900/40 border border-gray-800 rounded-xl p-3 space-y-2">
                   <span className="text-[11px] font-semibold text-gray-300">Chế độ phân tích AI:</span>
-                  <div className="grid grid-cols-2 gap-3">
+                  <div className="grid grid-cols-3 gap-3">
                     <label
                       onClick={() => setYtMode('short')}
                       className={`cursor-pointer rounded-xl p-3 border transition flex flex-col gap-1 ${
@@ -308,6 +317,20 @@ export default function YouTubeModal(props) {
                         <input type="radio" checked={ytMode === 'story'} onChange={() => setYtMode('story')} className="accent-red-500" />
                       </div>
                       <p className="text-[10px] text-gray-400">Trích xuất câu chuyện trọn vẹn, phóng sự có mở đầu - cao trào - kết thúc.</p>
+                    </label>
+                    <label
+                      onClick={() => setYtMode('long')}
+                      className={`cursor-pointer rounded-xl p-3 border transition flex flex-col gap-1 ${
+                        ytMode === 'long'
+                          ? 'bg-red-950/40 border-red-500/60 ring-1 ring-red-500/40'
+                          : 'bg-gray-900/50 border-gray-800 hover:border-gray-700'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between">
+                        <span className="text-xs font-bold text-white">🎬 Long Mode (3–5 phút)</span>
+                        <input type="radio" checked={ytMode === 'long'} onChange={() => setYtMode('long')} className="accent-red-500" />
+                      </div>
+                      <p className="text-[10px] text-gray-400">Cảnh dài 180–300s trọn vẹn mở đầu - cao trào - kết thúc, hợp video ngang YouTube/Facebook.</p>
                     </label>
                   </div>
                 </div>
@@ -458,7 +481,7 @@ export default function YouTubeModal(props) {
                           type="button"
                           onClick={() => {
                             const rows = ytHistoryList
-                              .map(r => `${r.asset_code}\t${r.url}\t${r.title || ''}\t${r.date_added || ''}`)
+                              .map(r => `${r.matched_code || r.asset_code}\t${r.url}\t${r.title || ''}\t${r.date_added || ''}`)
                               .join('\n');
                             navigator.clipboard.writeText(rows);
                             setBatchLookupCopiedTag('excel_rows');
@@ -478,15 +501,40 @@ export default function YouTubeModal(props) {
                         <button
                           type="button"
                           onClick={() => {
-                            const codes = ytHistoryList.map(r => r.asset_code).filter(Boolean).join('\n');
-                            navigator.clipboard.writeText(codes);
-                            setBatchLookupCopiedTag('all_codes');
+                            navigator.clipboard.writeText(allBaseCodes.join('\n'));
+                            setBatchLookupCopiedTag('all_base_codes');
                             setTimeout(() => setBatchLookupCopiedTag(''), 2000);
                           }}
-                          className="px-2.5 py-1 bg-gray-800 hover:bg-gray-700 border border-gray-700 text-gray-200 rounded-lg text-[10px] font-semibold flex items-center gap-1 transition cursor-pointer"
+                          disabled={allBaseCodes.length === 0}
+                          className="px-2.5 py-1 bg-gray-800 hover:bg-gray-700 border border-gray-700 text-gray-200 rounded-lg text-[10px] font-semibold flex items-center gap-1 transition cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                          title="Copy toàn bộ mã quản lý gốc (mỗi mã 1 dòng)"
                         >
+                          <Copy className="w-3 h-3" />
                           <span>
-                            {batchLookupCopiedTag === 'all_codes' ? '✓ Đã chép Mã!' : 'Copy tất cả Mã'}
+                            {batchLookupCopiedTag === 'all_base_codes'
+                              ? '✓ Đã chép Mã gốc!'
+                              : `Copy tất cả Mã gốc (${allBaseCodes.length})`}
+                          </span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => {
+                            navigator.clipboard.writeText(allDongCodes.join('\n'));
+                            setBatchLookupCopiedTag('all_dong_codes');
+                            setTimeout(() => setBatchLookupCopiedTag(''), 2000);
+                          }}
+                          disabled={allDongCodes.length === 0}
+                          className="px-2.5 py-1 bg-amber-950/60 hover:bg-amber-900/70 border border-amber-700/60 text-amber-200 rounded-lg text-[10px] font-semibold flex items-center gap-1 transition cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                          title={allDongCodes.length === 0
+                            ? 'Chưa có video nào trong kết quả được xuất bằng chế độ Đông'
+                            : 'Copy toàn bộ mã theo ngày đã chỉnh của chế độ Đông (mỗi mã 1 dòng)'}
+                        >
+                          <Copy className="w-3 h-3" />
+                          <span>
+                            {batchLookupCopiedTag === 'all_dong_codes'
+                              ? '✓ Đã chép Mã Đông!'
+                              : `Copy tất cả Mã ngày Đông (${allDongCodes.length})`}
                           </span>
                         </button>
 
@@ -516,57 +564,108 @@ export default function YouTubeModal(props) {
                       <p className="text-[11px] text-gray-600 mt-1">Khi bạn dán link và cắt clip, mã quản lý sẽ tự động lưu vào đây.</p>
                     </div>
                   ) : (
-                    ytHistoryList.map(rec => (
+                    ytHistoryList.map(rec => {
+                      const displayCode = rec.matched_code || rec.asset_code;
+                      const isDongMatch = Boolean(rec.matched_code && rec.matched_code !== rec.asset_code);
+                      const cardKey = `${rec.yt_id || rec.asset_code}_${rec.matched_code || ''}`;
+                      const extraDongCodes = (Array.isArray(rec.dong_codes) ? rec.dong_codes : []).filter(
+                        c => c && c !== displayCode
+                      );
+                      return (
                       <div
-                        key={rec.yt_id || rec.asset_code}
+                        key={cardKey}
                         className="p-3 bg-gray-900/60 hover:bg-gray-900/90 border border-gray-800 hover:border-gray-700 rounded-xl flex items-center justify-between gap-3 transition group"
                       >
                         {/* Left: Code badge & Date */}
                         <div className="flex items-start gap-3 min-w-0">
                           <button
                             type="button"
-                            onClick={() => copyAssetCode(rec.asset_code)}
-                            className={`flex flex-col items-center justify-center px-2.5 py-1.5 rounded-lg shrink-0 border transition-all cursor-pointer group/badge relative select-none ${
-                              ytCopiedAssetCode === rec.asset_code
-                                ? 'bg-emerald-950/80 border-emerald-500/80 shadow-md shadow-emerald-950/50 scale-105'
-                                : 'bg-gradient-to-br from-indigo-950/80 to-purple-950/80 border-indigo-700/50 hover:border-indigo-400 hover:from-indigo-900/90 hover:to-purple-900/90 hover:scale-105 active:scale-95'
+                            onClick={() => copyAssetCode(displayCode)}
+                            className={`flex flex-col items-center justify-center px-2.5 py-1.5 rounded-lg shrink-0 border transition-colors cursor-pointer group/badge relative select-none ${
+                              ytCopiedAssetCode === displayCode
+                                ? 'bg-emerald-950/80 border-emerald-500/80 shadow-md shadow-emerald-950/50'
+                                : isDongMatch
+                                  ? 'bg-amber-950/40 border-amber-600/60 hover:border-amber-400 hover:bg-amber-950/70'
+                                  : 'bg-[#181c29] border-[#343d56] hover:border-indigo-400 hover:bg-[#1e2438]'
                             }`}
-                            title={`Click để sao chép mã: ${rec.asset_code}`}
+                            title={`Click để sao chép mã: ${displayCode}`}
                           >
                             <div className="flex items-center gap-1">
                               <span className={`text-xs font-mono font-extrabold tracking-wider ${
-                                ytCopiedAssetCode === rec.asset_code ? 'text-emerald-300' : 'text-indigo-200'
+                                ytCopiedAssetCode === displayCode
+                                  ? 'text-emerald-300'
+                                  : isDongMatch
+                                    ? 'text-amber-300'
+                                    : 'text-indigo-200'
                               }`}>
-                                {rec.asset_code}
+                                {displayCode}
                               </span>
-                              {ytCopiedAssetCode === rec.asset_code ? (
-                                <CheckCircle2 className="w-3 h-3 text-emerald-400 animate-in zoom-in-50 duration-150" />
+                              {ytCopiedAssetCode === displayCode ? (
+                                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
                               ) : (
-                                <Copy className="w-2.5 h-2.5 text-indigo-400/60 group-hover/badge:text-indigo-300 transition" />
+                                <Copy className={`w-3 h-3 transition-colors ${
+                                  isDongMatch
+                                    ? 'text-amber-400/70 group-hover/badge:text-amber-300'
+                                    : 'text-indigo-400/70 group-hover/badge:text-indigo-300'
+                                }`} />
                               )}
                             </div>
-                            <span className={`text-[9px] font-medium mt-0.5 ${
-                              ytCopiedAssetCode === rec.asset_code ? 'text-emerald-400 font-bold' : 'text-indigo-400'
+                            <span className={`text-[11px] font-medium mt-0.5 ${
+                              ytCopiedAssetCode === displayCode
+                                ? 'text-emerald-400 font-bold'
+                                : isDongMatch
+                                  ? 'text-amber-400/80'
+                                  : 'text-indigo-400'
                             }`}>
-                              {ytCopiedAssetCode === rec.asset_code ? 'Đã chép mã!' : (rec.date_added || 'Hôm nay')}
+                              {ytCopiedAssetCode === displayCode ? 'Đã chép mã!' : (rec.date_added || 'Hôm nay')}
                             </span>
                           </button>
 
                           <div className="min-w-0">
-                            <div className="flex items-center gap-1.5 min-w-0">
-                              <h4 className="text-xs font-bold text-gray-100 truncate group-hover:text-white" title={rec.title}>
+                            <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
+                              <h4 className="text-xs font-bold text-slate-100 truncate group-hover:text-white" title={rec.title}>
                                 {rec.title || 'YouTube Video'}
                               </h4>
-                              {rec.matched_query && rec.matched_query.toUpperCase() !== (rec.asset_code || '').toUpperCase() && (
-                                <span className="px-1.5 py-0.2 rounded bg-cyan-950/70 border border-cyan-700/50 text-[9px] font-mono text-cyan-300 shrink-0">
+                              {isDongMatch && rec.asset_code && (
+                                <button
+                                  type="button"
+                                  onClick={() => copyAssetCode(rec.asset_code)}
+                                  className="px-1.5 py-0.5 rounded bg-slate-800/90 hover:bg-slate-700 border border-slate-600/60 text-[10px] font-mono text-slate-300 shrink-0 cursor-pointer transition"
+                                  title={`Mã quản lý gốc: ${rec.asset_code} (click để chép)`}
+                                >
+                                  Gốc: {rec.asset_code}
+                                </button>
+                              )}
+                              {!isDongMatch && rec.matched_query && rec.matched_query.toUpperCase() !== (displayCode || '').toUpperCase() && (
+                                <span className="px-1.5 py-0.5 rounded bg-cyan-950/70 border border-cyan-700/50 text-[11px] font-mono text-cyan-300 shrink-0">
                                   Khớp: {rec.matched_query}
                                 </span>
                               )}
+                              {extraDongCodes.slice(0, 4).map(dc => (
+                                <button
+                                  key={dc}
+                                  type="button"
+                                  onClick={() => copyAssetCode(dc)}
+                                  className={`px-1.5 py-0.5 rounded border text-[10px] font-mono shrink-0 cursor-pointer transition ${
+                                    ytCopiedAssetCode === dc
+                                      ? 'bg-emerald-950/80 border-emerald-500/70 text-emerald-300'
+                                      : 'bg-amber-950/50 hover:bg-amber-900/70 border-amber-700/50 text-amber-300'
+                                  }`}
+                                  title={`Mã Đông đã xuất: ${dc} (click để chép)`}
+                                >
+                                  {ytCopiedAssetCode === dc ? `✓ ${dc}` : dc}
+                                </button>
+                              ))}
+                              {extraDongCodes.length > 4 && (
+                                <span className="text-[10px] font-mono text-amber-400/70 shrink-0">
+                                  +{extraDongCodes.length - 4}
+                                </span>
+                              )}
                             </div>
-                            <div className="flex items-center gap-2 mt-1 text-[11px] text-gray-400">
-                              <span className="font-mono text-gray-500 text-[10px] truncate max-w-xs">{rec.url}</span>
+                            <div className="flex items-center gap-2 mt-1 text-[11px] text-slate-400 tabular-nums">
+                              <span className="font-mono text-slate-500 truncate max-w-xs">{rec.url}</span>
                               <span>·</span>
-                              <span className="text-emerald-400 font-medium text-[10px]">{rec.clips_count || 0} clips đã cắt</span>
+                              <span className="text-emerald-400 font-medium">{rec.clips_count || 0} clips đã cắt</span>
                             </div>
                           </div>
                         </div>
@@ -575,15 +674,15 @@ export default function YouTubeModal(props) {
                         <div className="flex items-center gap-1.5 shrink-0">
                           <button
                             type="button"
-                            onClick={() => copyAssetCode(rec.asset_code)}
+                            onClick={() => copyAssetCode(displayCode)}
                             className={`px-2.5 py-1.5 border rounded-lg text-xs font-semibold flex items-center gap-1 transition ${
-                              ytCopiedAssetCode === rec.asset_code
+                              ytCopiedAssetCode === displayCode
                                 ? 'bg-emerald-950/70 border-emerald-500/80 text-emerald-300 shadow-sm'
                                 : 'bg-indigo-950/50 hover:bg-indigo-900/70 text-indigo-200 border-indigo-700/60 hover:border-indigo-500/80'
                             }`}
-                            title={`Sao chép mã quản lý ${rec.asset_code}`}
+                            title={`Sao chép mã ${displayCode}`}
                           >
-                            {ytCopiedAssetCode === rec.asset_code ? (
+                            {ytCopiedAssetCode === displayCode ? (
                               <>
                                 <CheckCircle2 className="w-3 h-3 text-emerald-400" />
                                 <span className="text-emerald-300">Đã chép mã!</span>
@@ -610,13 +709,13 @@ export default function YouTubeModal(props) {
                             type="button"
                             onClick={() => {
                               navigator.clipboard.writeText(rec.url);
-                              setYtCopiedCode(rec.asset_code);
+                              setYtCopiedCode(cardKey);
                               setTimeout(() => setYtCopiedCode(''), 2000);
                             }}
                             className="px-2.5 py-1.5 bg-gray-800 hover:bg-gray-700 text-gray-200 border border-gray-700 rounded-lg text-xs font-semibold flex items-center gap-1 transition"
                             title="Sao chép link YouTube gốc"
                           >
-                            {ytCopiedCode === rec.asset_code ? (
+                            {ytCopiedCode === cardKey ? (
                               <>
                                 <CheckCircle2 className="w-3 h-3 text-emerald-400" />
                                 <span className="text-emerald-400">Đã chép link!</span>
@@ -643,7 +742,8 @@ export default function YouTubeModal(props) {
                           </button>
                         </div>
                       </div>
-                    ))
+                      );
+                    })
                   )}
                 </div>
               </div>
@@ -652,23 +752,20 @@ export default function YouTubeModal(props) {
               <div className="space-y-4 pt-1 animate-in fade-in duration-150">
                 {/* Input URL & Mode */}
                 <div className="space-y-2">
-                  <div className="flex items-center justify-between">
+                  <div className="space-y-1.5">
                     <label className="text-[11px] font-medium text-gray-300 flex items-center gap-1.5">
                       <span>Dán link YouTube (Public hoặc Unlisted)</span>
                       <span className="text-[10px] text-gray-500">· Hỗ trợ link youtube.com hoặc youtu.be</span>
                     </label>
-                    <div className="flex items-center gap-1.5 bg-black/40 border border-gray-700/80 px-2 py-0.5 rounded-lg">
-                      <span className="text-[10px] text-gray-400 font-medium">Tiền tố mã:</span>
-                      <input
-                        type="text"
-                        value={ytCodePrefix}
-                        onChange={e => handleUpdatePrefix(e.target.value)}
-                        placeholder="COP"
-                        maxLength={8}
-                        className="w-14 bg-black/60 border border-gray-600 rounded px-1.5 py-0.5 text-center font-mono font-bold text-indigo-300 text-[11px] uppercase focus:outline-none focus:border-indigo-400 transition"
-                        title="Tùy chỉnh tiền tố mã định danh (VD: COP, VID, CAM...). Mặc định là COP"
-                      />
-                    </div>
+                    <NamingModeControl
+                      variant="modal"
+                      config={config}
+                      updateCfg={updateCfg}
+                      ytCodePrefix={ytCodePrefix}
+                      handleUpdatePrefix={handleUpdatePrefix}
+                      onSwitchNamingMode={onSwitchNamingMode}
+                    />
+                    <SendTitleToggle config={config} updateCfg={updateCfg} />
                   </div>
                   <div className="flex gap-2">
                     <div className="relative flex-1">
@@ -709,6 +806,15 @@ export default function YouTubeModal(props) {
                         }`}
                       >
                         🎥 Story (90–120s / 1p30s–2p)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setYtMode('long')}
+                        className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition ${
+                          ytMode === 'long' ? 'bg-amber-600 text-white' : 'text-gray-400 hover:text-white'
+                        }`}
+                      >
+                        🎬 Dài (3–5p)
                       </button>
                     </div>
 
@@ -807,7 +913,7 @@ export default function YouTubeModal(props) {
                           type="button"
                           onClick={() => {
                             navigator.clipboard.writeText(ytDupCheck.record?.url);
-                            alert('✅ Đã copy link YouTube gốc!');
+                            onNotify?.('Đã copy link YouTube gốc!', 'success');
                           }}
                           className="px-2.5 py-1.5 bg-gray-800 hover:bg-gray-700 text-gray-200 text-xs font-semibold rounded-lg flex items-center gap-1 transition"
                         >
@@ -909,14 +1015,30 @@ export default function YouTubeModal(props) {
                           </div>
                         </div>
                         {ytCandidates.length > 1 && (
-                          <button
-                            onClick={handleDownloadAllYtCandidates}
-                            disabled={ytDownloadAllBusy}
-                            className="px-3 py-1.5 bg-gradient-to-r from-indigo-600 to-purple-600 hover:from-indigo-500 hover:to-purple-500 disabled:opacity-50 text-white text-xs font-semibold rounded-lg shrink-0 flex items-center gap-1.5 transition shadow"
-                          >
-                            {ytDownloadAllBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin text-indigo-200" /> : <Download className="w-3.5 h-3.5" />}
-                            <span>{ytDownloadAllBusy ? 'Đang tải 3 luồng cùng lúc...' : `Tải tất cả (${ytCandidates.length}) - 3 luồng song song`}</span>
-                          </button>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <button
+                              onClick={handleDownloadAllYtCandidates}
+                              disabled={ytDownloadAllBusy}
+                              className="px-3 py-1.5 bg-gradient-to-r from-indigo-600 to-purple-600 hover:from-indigo-500 hover:to-purple-500 disabled:opacity-50 text-white text-xs font-semibold rounded-lg shrink-0 flex items-center gap-1.5 transition shadow"
+                            >
+                              {ytDownloadAllBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin text-indigo-200" /> : <Download className="w-3.5 h-3.5" />}
+                              <span>
+                                {ytDownloadAllBusy
+                                  ? `Đang tải ${ytDownloadAllProg?.completed || 0}/${ytDownloadAllProg?.total || ytCandidates.length} cảnh...`
+                                  : `Tải tất cả (${ytCandidates.length}) - 3 luồng song song`}
+                              </span>
+                            </button>
+                            {ytDownloadAllBusy && stopDownloadAllYtCandidates && (
+                              <button
+                                onClick={stopDownloadAllYtCandidates}
+                                title="Dừng tải các cảnh còn lại"
+                                className="px-2.5 py-1.5 bg-red-700/80 hover:bg-red-600 text-white text-xs font-semibold rounded-lg shrink-0 flex items-center gap-1 transition shadow"
+                              >
+                                <Square className="w-3 h-3" />
+                                <span>Dừng tải</span>
+                              </button>
+                            )}
+                          </div>
                         )}
                       </div>
                     )}
@@ -929,7 +1051,7 @@ export default function YouTubeModal(props) {
                       </div>
 
                       {ytCandidates.length === 0 ? (
-                        <div className="p-6 text-center text-gray-500 text-xs border border-dashed border-gray-800 rounded-xl">
+                        <div className="p-6 text-center text-slate-400 text-xs border border-dashed border-[#252b3d] rounded-xl">
                           Gemini không phát hiện khoảnh khắc nào thực sự kịch tính đạt tiêu chuẩn. Thử đổi sang chế độ Story hoặc link khác.
                         </div>
                       ) : (
@@ -940,56 +1062,56 @@ export default function YouTubeModal(props) {
                           return (
                             <div
                               key={idx}
-                              className={`p-3.5 bg-gray-900/40 hover:bg-gray-900/70 border rounded-xl transition flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+                              className={`p-3.5 bg-[#181c29] hover:bg-[#1e2334] border rounded-xl transition-colors flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
                                 isDownloading
-                                  ? 'border-indigo-500/70 bg-indigo-950/20 shadow-[0_0_15px_rgba(99,102,241,0.15)]'
+                                  ? 'border-indigo-500/70 bg-indigo-950/20'
                                   : isDownloaded
-                                  ? 'border-emerald-800/40 bg-emerald-950/10'
-                                  : 'border-gray-800/80 hover:border-gray-700'
+                                  ? 'border-emerald-700/45 bg-emerald-950/15'
+                                  : 'border-[#252b3d] hover:border-[#343d56]'
                               }`}
                             >
                               <div className="flex-1 min-w-0">
-                                <div className="flex items-center gap-2 mb-1 flex-wrap">
-                                  <span className="px-1.5 py-0.5 rounded bg-red-950 text-red-300 border border-red-800/50 text-[9px] font-bold font-mono">
+                                <div className="flex items-center gap-2 mb-1.5 flex-wrap">
+                                  <span className="px-2 py-0.5 rounded bg-red-950 text-red-300 border border-red-800/50 text-[11px] font-bold font-mono tabular-nums">
                                     #{idx + 1}
                                   </span>
-                                  <span className="px-2 py-0.5 rounded-full bg-emerald-950/60 text-emerald-300 border border-emerald-800/40 text-[9px] font-mono font-semibold">
+                                  <span className="px-2 py-0.5 rounded-full bg-emerald-950/60 text-emerald-300 border border-emerald-800/40 text-[11px] font-mono font-semibold tabular-nums">
                                     ⏱ {cand.start_time} ➔ {cand.end_time} ({cand.clip_duration || 16}s)
                                   </span>
-                                  <span className={`px-2 py-0.5 rounded-full text-[9px] font-mono font-bold border ${
+                                  <span className={`px-2 py-0.5 rounded-full text-[11px] font-mono font-bold border tabular-nums ${
                                     (cand.viral_score ?? 7) >= 8.5
                                       ? 'bg-amber-950/70 text-amber-300 border-amber-600/50'
                                       : (cand.viral_score ?? 7) > 6
                                       ? 'bg-indigo-950/70 text-indigo-300 border-indigo-600/50'
-                                      : 'bg-gray-800/60 text-gray-400 border-gray-700/40'
+                                      : 'bg-[#12151f] text-slate-400 border-[#252b3d]'
                                   }`}>
                                     ⭐ {cand.viral_score ?? 7}/10
                                   </span>
                                 </div>
-                                <h5 className="text-xs font-bold text-white text-left break-words">
+                                <h5 className="text-[13px] font-bold text-white text-left break-words">
                                   {cand.title}
                                 </h5>
                                 {cand.score_reason && (
-                                  <p className="text-[10px] text-amber-300/90 mt-0.5 text-left italic">
+                                  <p className="text-[11px] text-amber-300/90 mt-0.5 text-left italic">
                                     🎯 {cand.score_reason}
                                   </p>
                                 )}
                                 {cand.highlight_reason && (
-                                  <p className="text-[11px] text-gray-400 mt-1 text-left line-clamp-2">
+                                  <p className="text-xs text-slate-400 mt-1 text-left line-clamp-2">
                                     💡 {cand.highlight_reason}
                                   </p>
                                 )}
 
                                 {/* Lỗi tải về hoặc mất mạng kèm nút thử lại */}
                                 {ytDownloadErrors[idx] && (
-                                  <div className="mt-2 p-2 rounded-xl bg-red-950/70 border border-red-800/80 text-[11px] text-red-300 flex items-center justify-between gap-2 animate-in fade-in">
+                                  <div className="mt-2 p-2.5 rounded-xl bg-red-950/70 border border-red-800/80 text-xs text-red-300 flex items-center justify-between gap-2">
                                     <span className="truncate flex-1">⚠️ {ytDownloadErrors[idx]}</span>
                                     <button
                                       type="button"
                                       onClick={() => handleDownloadYtCandidate(cand, idx)}
-                                      className="px-2.5 py-1 rounded-lg bg-red-800 hover:bg-red-700 text-white font-bold text-[10px] shrink-0 transition shadow flex items-center gap-1"
+                                      className="px-2.5 py-1 rounded-lg bg-red-700 hover:bg-red-600 text-white font-bold text-[11px] shrink-0 transition-colors flex items-center gap-1"
                                     >
-                                      <RefreshCw className="w-2.5 h-2.5" />
+                                      <RefreshCw className="w-3 h-3" />
                                       <span>Thử lại</span>
                                     </button>
                                   </div>
@@ -998,16 +1120,16 @@ export default function YouTubeModal(props) {
                                 {/* Thanh tiến trình tải thời gian thực */}
                                 {isDownloading && (
                                   <div className="mt-2.5 space-y-1">
-                                    <div className="flex items-center justify-between text-[10px]">
+                                    <div className="flex items-center justify-between text-[11px]">
                                       <span className="text-indigo-300 font-semibold flex items-center gap-1.5">
-                                        <Loader2 className="w-3 h-3 animate-spin text-indigo-400" />
+                                        <Loader2 className="w-3.5 h-3.5 animate-spin text-indigo-400" />
                                         {downloadInfo.statusText}
                                       </span>
-                                      <span className="font-mono font-bold text-indigo-300">{downloadInfo.percent}%</span>
+                                      <span className="font-mono font-bold tabular-nums text-indigo-300">{downloadInfo.percent}%</span>
                                     </div>
-                                    <div className="w-full bg-gray-800/80 rounded-full h-2 overflow-hidden border border-indigo-950/60 p-[1px]">
+                                    <div className="w-full bg-[#12151f] rounded-full h-2 overflow-hidden border border-[#252b3d] p-[1px]">
                                       <div
-                                        className="bg-gradient-to-r from-indigo-500 via-purple-500 to-cyan-400 h-full rounded-full transition-all duration-300 ease-out shadow-sm"
+                                        className="bg-indigo-500 h-full rounded-full transition-[width] duration-300 ease-out"
                                         style={{ width: `${downloadInfo.percent}%` }}
                                       />
                                     </div>

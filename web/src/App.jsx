@@ -18,19 +18,30 @@ import {
   Section,
   FontPicker,
   FONT_OPTIONS,
-  Badge
+  Badge,
+  ToastContainer,
+  StudioDialog
 } from './components/ui';
 
 import { DEF, FONT_MAP, wrapTitleText, buildTitleOverlayBlob, buildTimedCustomTextBlobs } from './utils/canvasCompositor';
+import { sanitizePrefix } from './utils/namingFormat';
+import { frameDims } from './utils/frame';
 import YouTubeModal from './components/YouTubeModal';
+import SendTitleToggle from './components/SendTitleToggle';
 import FacebookReelsMockup from './components/FacebookReelsMockup';
 import CustomTextStageLayer from './components/CustomTextStageLayer';
 import CustomTextInspector from './components/CustomTextInspector';
+import { useToastDialog } from './hooks/useToastDialog';
+import AnalyzeTab from './features/analyze/AnalyzeTab';
+import QueueSidebar from './features/edit/QueueSidebar';
+import InspectorSidebar from './features/edit/InspectorSidebar';
+import SupportModal from './features/modals/SupportModal';
+import ForceUpdateModal from './features/modals/ForceUpdateModal';
 // ── App ──
 export default 
 function App() {
   const [tab, setTab]         = useState('analyze');
-  const [config, setConfig]   = useState({ api_keys: [''], output_folder: '', model_name: 'gemini-3.5-flash-lite', analysis_parallel: 3, export_threads: 2, export_crf: 20, export_preset: 'fast', export_encoder: 'libx264', export_resolution: '1080x1920', export_fps: null, box_bg_color_hex: '#222222' });
+  const [config, setConfig]   = useState({ api_keys: [''], output_folder: '', model_name: 'gemini-3.5-flash-lite', analysis_parallel: 3, export_threads: 2, export_crf: 20, export_preset: 'fast', export_encoder: 'libx264', export_resolution: '1080x1920', export_fps: null, box_bg_color_hex: '#222222', naming_mode: 'default', dong_prefix: 'Đ', dong_day: '', dong_month: '', dong_start_index: 1, dong_sub_code: '01' });
   const [videos, setVideos]   = useState([]);           // ── all videos in queue ────────────────────────────────────────────────────────
   const totalAllCandidates = useMemo(() => {
     return (videos || []).reduce((acc, v) => acc + (v.candidates?.length || 0), 0);
@@ -45,7 +56,10 @@ const [lastCutPath, setLastCutPath] = useState('');   // path of last cut clip (
   // analysisMode persists via localStorage: 'short' | 'story'
   const [analysisMode, setAnalysisMode] = useState(() => localStorage.getItem('analysisMode') || 'short');
   // clipDuration: user-set target length in Short Mode (persists via localStorage)
-  const [clipDuration, setClipDuration] = useState(() => Number(localStorage.getItem('clipDuration') || 16));
+  const [clipDuration, setClipDuration] = useState(() => {
+    const saved = Number(localStorage.getItem('clipDuration'));
+    return Number.isFinite(saved) && saved >= 5 && saved <= 90 ? saved : 16;
+  });
   const [selEditIdx, setSelEditIdx]   = useState(-1);   // ── selected item in Tab 2 edit queue ────────────────────────────────────────────────────────
 const [fonts, setFonts]     = useState([]);
   const [encoders, setEncoders] = useState(['libx264']);
@@ -56,7 +70,20 @@ const [fonts, setFonts]     = useState([]);
   const [cutBusy, setCutBusy] = useState(false);
   const [sendAllBusy, setSendAllBusy] = useState(false);
   const [sendAllVideosBusy, setSendAllVideosBusy] = useState(false);
+  const [bulkCutProg, setBulkCutProg] = useState({ status: 'idle', completed: 0, added: 0, failed: 0, total: 0, current: '', scope: '' });
   const [exportProg, setExportProg] = useState({ status: 'idle', completed: 0, total: 0, current: '' });
+  const [inspectorTab, setInspectorTab] = useState('title');
+  const [showQueuePromptDrawer, setShowQueuePromptDrawer] = useState(false);
+  const {
+    toasts,
+    dismissToast,
+    notify,
+    dialogState,
+    handleDialogConfirm,
+    handleDialogCancel,
+    openConfirm,
+    openPrompt,
+  } = useToastDialog();
   const [batches, setBatches]                     = useState([]);
   const [activeBatchId, setActiveBatchId]         = useState('default');
   const [batchNameInput, setBatchNameInput]       = useState('');
@@ -79,6 +106,7 @@ const [fonts, setFonts]     = useState([]);
   const [videoLoaded, setVideoLoaded] = useState(false);
   const [regenningIdx,  setRegenningIdx]    = useState(-1);  // queue idx being regenerated
   // Inpaint job polling state: null | {jobId, pct, msg, status}
+  const [inpaintJob, setInpaintJob] = useState(null);
   // ── YouTube Direct Visual Analysis State ──
   const [showYtModal, setShowYtModal]             = useState(false);
   const [ytUrl, setYtUrl]                         = useState('');
@@ -91,6 +119,9 @@ const [fonts, setFonts]     = useState([]);
   const [ytDownloadedSet, setYtDownloadedSet]     = useState(() => new Set());
   const [ytError, setYtError]                     = useState('');
   const [ytDownloadAllBusy, setYtDownloadAllBusy] = useState(false);
+  const [ytDownloadAllProg, setYtDownloadAllProg] = useState({ completed: 0, total: 0 });
+  const ytDownloadAllCancelRef                    = useRef(false);
+  const ytDownloadAllAbortRef                     = useRef(new Set());
   const [ytCookiesStatus, setYtCookiesStatus]     = useState({ has_cookies: false, filename: '', size: 0 });
   const [showCookieGuide, setShowCookieGuide]     = useState(false);
   const [cookieInputText, setCookieInputText]     = useState('');
@@ -114,7 +145,14 @@ const [fonts, setFonts]     = useState([]);
     setYtCopiedAssetCode(code);
     setTimeout(() => setYtCopiedAssetCode(''), 2000);
   };
-  const [ytCodePrefix, setYtCodePrefix]           = useState(() => localStorage.getItem('ytCodePrefix') || 'COP');
+  const [ytCodePrefix, setYtCodePrefix]           = useState(() => {
+    const rawSaved = localStorage.getItem('ytCodePrefix') || 'COP';
+    const cleaned = sanitizePrefix(rawSaved, 'COP');
+    if (cleaned !== rawSaved) {
+      localStorage.setItem('ytCodePrefix', cleaned);
+    }
+    return cleaned;
+  });
   const [ytDownloadErrors, setYtDownloadErrors]   = useState({}); // { [candIdx]: string }
   const [redownloadingMap, setRedownloadingMap]   = useState({}); // { [clipPath]: boolean }
   const [isRedownloadingAll, setIsRedownloadingAll] = useState(false);
@@ -179,7 +217,22 @@ const dragFinalSub  = useRef(null);
 
   // ── Always merge with DEF so controls always show correct defaults ──
   const currentEditItem = editQueue[selEditIdx] || null;
-  const editState = { ...DEF, ...(currentEditItem?.state || {}) };
+  const editState = useMemo(
+    () => ({ ...DEF, ...(currentEditItem?.state || {}) }),
+    [currentEditItem]
+  );
+  // Design canvas (CW×CH) and on-screen stage (SW×SH) of the selected clip's export frame.
+  const { CW: FW, CH: FH, SW, SH } = frameDims(editState.frame);
+
+  // Quantize time passed to InspectorSidebar to 0.25s ONLY when an inspector pane displays live time.
+  // Keeps QueueSidebar & InspectorSidebar isolated from 60fps video playback updates.
+  const needsLiveInspectorTime =
+    tab === 'edit' &&
+    (inspectorTab === 'overlay' ||
+      inspectorTab === 'blur' ||
+      (inspectorTab === 'title' && (editState.custom_texts?.length || 0) > 0));
+  const inspectorQuarterTick = needsLiveInspectorTime ? Math.round(currentTime * 4) : 0;
+  const inspectorTime = useMemo(() => inspectorQuarterTick / 4, [inspectorQuarterTick]);
 
   const editQueueRef = useRef(editQueue);
   editQueueRef.current = editQueue;
@@ -250,7 +303,7 @@ const dragFinalSub  = useRef(null);
   const handleTranscribeSub = useCallback(async () => {
     const vPath = currentEditItem?.clip_path || currentEditItem?.path;
     if (!vPath) {
-      alert('Vui lòng chọn một clip trong danh sách chỉnh sửa để tạo phụ đề.');
+      notify('Vui lòng chọn một clip trong danh sách chỉnh sửa để tạo phụ đề.', 'warning');
       return;
     }
     setTranscribingSub(true);
@@ -274,16 +327,16 @@ const dragFinalSub  = useRef(null);
           srt_path: data.path,
           words_data: data.words,
         });
-        alert(`✅ Đã bóc phụ đề thành công!\n• Nguồn: ${editState?.sub_engine === 'whisper' ? 'Stable Whisper (Khớp âm học từng từ)' : 'Gemini AI'}\n• Số từ: ${nWords > 0 ? nWords + ' từ (Acoustic Words)' : 'SRT cues'}\n• File: ${data.path}`);
+        notify(`✅ Đã bóc phụ đề thành công!\n• Nguồn: ${editState?.sub_engine === 'whisper' ? 'Stable Whisper (Khớp âm học từng từ)' : 'Gemini AI'}\n• Số từ: ${nWords > 0 ? nWords + ' từ (Acoustic Words)' : 'SRT cues'}`, 'success');
       } else {
-        alert(`⚠️ Không tạo được phụ đề: ${data?.detail || 'Lỗi xử lý âm thanh'}`);
+        notify(`⚠️ Không tạo được phụ đề: ${data?.detail || 'Lỗi xử lý âm thanh'}`, 'warning');
       }
     } catch (err) {
-      alert(`❌ Lỗi kết nối khi tạo phụ đề: ${err.message}`);
+      notify(`❌ Lỗi kết nối khi tạo phụ đề: ${err.message}`, 'error');
     } finally {
       setTranscribingSub(false);
     }
-  }, [currentEditItem, editState, patchEdit]);
+  }, [currentEditItem, editState, patchEdit, notify]);
 
   // ── Auto-sync computed title_lines to clip state so Export uses identical lines ──
   useEffect(() => {
@@ -293,7 +346,7 @@ const dragFinalSub  = useRef(null);
     if (!titleText.trim()) return;
 
     const wrapPct = Math.max(0.3, Math.min(1.0, editState?.title_wrap_pct ?? 1.0));
-    const fullContainerW = 1080 - 2 * 26.67;
+    const fullContainerW = FW - 2 * 26.67;
     const boxW1080 = fullContainerW * wrapPct;
     const fontSize1080 = editState?.font_size || 52;
     const boxMode = editState?.box_mode || 'frame';
@@ -321,6 +374,7 @@ const dragFinalSub  = useRef(null);
     editState?.font_bold,
     editState?.font_italic,
     editState?.letter_spacing,
+    FW,
     selEditIdx,
     patchEdit
   ]);
@@ -369,6 +423,16 @@ const dragFinalSub  = useRef(null);
     else setSelBlurBoxIdx(-1);
     if (type === 'custom_text' && id !== null && id >= 0) setSelCustomTextIdx(id);
 
+    const tabMap = {
+      title: 'title',
+      custom_text: 'title',
+      subtitle: 'subtitle',
+      video: 'visual',
+      overlay: 'overlay',
+      blur_box: 'overlay',
+    };
+    if (tabMap[type]) setInspectorTab(tabMap[type]);
+
     const sectionMap = {
       video: 'section-video',
       title: 'section-title',
@@ -384,8 +448,7 @@ const dragFinalSub  = useRef(null);
         if (el) {
           el.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
           const btn = el.querySelector('button');
-          const hasContent = el.querySelector('.space-y-2');
-          if (!hasContent && btn) btn.click();
+          if (el.children.length < 2 && btn) btn.click();
         }
       }, 60);
     }
@@ -405,8 +468,8 @@ const dragFinalSub  = useRef(null);
       const dx = Math.round((moveEv.clientX - startX) * (1080 / 324));
       const dy = Math.round((moveEv.clientY - startY) * (1920 / 576));
       patchEdit({
-        video_x: Math.max(-540, Math.min(540, initialVx + dx)),
-        video_y: Math.max(-960, Math.min(960, initialVy + dy)),
+        video_x: Math.max(-FW / 2, Math.min(FW / 2, initialVx + dx)),
+        video_y: Math.max(-FH / 2, Math.min(FH / 2, initialVy + dy)),
       });
     };
     const onUp = () => {
@@ -549,11 +612,11 @@ const dragFinalSub  = useRef(null);
         const updated = (editState?.blur_boxes || []).map((b, i) => i === idx ? { ...b, x: newX, y: newY } : b);
         patchEdit({ blur_boxes: updated });
       } else {
-        // Legacy: output-frame pixels (1080×1920)
+        // Legacy: output-frame pixels (design canvas FW×FH)
         const dxVideo = Math.round((moveEv.clientX - startX) * (1080 / 324));
         const dyVideo = Math.round((moveEv.clientY - startY) * (1920 / 576));
-        const newX = Math.max(0, Math.min(1080 - box.w, initialX + dxVideo));
-        const newY = Math.max(0, Math.min(1920 - box.h, initialY + dyVideo));
+        const newX = Math.max(0, Math.min(FW - box.w, initialX + dxVideo));
+        const newY = Math.max(0, Math.min(FH - box.h, initialY + dyVideo));
         const updated = (editState?.blur_boxes || []).map((b, i) => i === idx ? { ...b, x: newX, y: newY } : b);
         patchEdit({ blur_boxes: updated });
       }
@@ -596,9 +659,9 @@ const dragFinalSub  = useRef(null);
         // Legacy: output-frame pixels
         const dxVideo = Math.round((moveEv.clientX - startX) * (1080 / 324));
         const dyVideo = Math.round((moveEv.clientY - startY) * (1920 / 576));
-        if (handle.includes('r')) newW = Math.max(20, Math.min(1080 - initialX, initialW + dxVideo));
+        if (handle.includes('r')) newW = Math.max(20, Math.min(FW - initialX, initialW + dxVideo));
         if (handle.includes('l')) { const pw = initialW - dxVideo; if (pw >= 20) { newX = Math.max(0, initialX + dxVideo); newW = pw; } }
-        if (handle.includes('b')) newH = Math.max(20, Math.min(1920 - initialY, initialH + dyVideo));
+        if (handle.includes('b')) newH = Math.max(20, Math.min(FH - initialY, initialH + dyVideo));
         if (handle.includes('t')) { const ph = initialH - dyVideo; if (ph >= 20) { newY = Math.max(0, initialY + dyVideo); newH = ph; } }
       }
       const updated = (editState?.blur_boxes || []).map((b, i) =>
@@ -637,7 +700,7 @@ const dragFinalSub  = useRef(null);
         custom_volume: 100,
       });
     } catch (err) {
-      alert(`Lỗi upload audio: ${err.message}`);
+      notify(`Lỗi upload audio: ${err.message}`, 'error');
     } finally {
       if (e.target) e.target.value = '';
     }
@@ -659,8 +722,8 @@ const handleOverlayUpload = async (e) => {
         path: data.path,
         url: data.url,
         type: data.type,
-        x: Math.max(0, 540 - Math.round(Math.min(400, data.w || 300) / 2)),
-        y: Math.max(0, 960 - Math.round(Math.min(400, data.h || 300) / 2)),
+        x: Math.max(0, FW / 2 - Math.round(Math.min(400, data.w || 300) / 2)),
+        y: Math.max(0, FH / 2 - Math.round(Math.min(400, data.h || 300) / 2)),
         w: Math.min(600, data.w || 300),
         h: Math.min(600, data.h || 300),
         opacity: 100,
@@ -676,7 +739,7 @@ const handleOverlayUpload = async (e) => {
       patchEdit({ overlays: [...curOverlays, newOverlay] });
       setSelOverlayIdx(curOverlays.length);
     } catch (err) {
-      alert(`Lỗi upload layer: ${err.message}`);
+      notify(`Lỗi upload layer: ${err.message}`, 'error');
     } finally {
       if (e.target) e.target.value = '';
     }
@@ -698,7 +761,7 @@ const handleOverlayUpload = async (e) => {
       );
       patchEdit({ overlays: updated });
     } catch (err) {
-      alert(`Lỗi tách nền BiRefNet: ${err.message}`);
+      notify(`Lỗi tách nền BiRefNet: ${err.message}`, 'error');
     } finally {
       setIsRemovingBg(false);
     }
@@ -721,9 +784,9 @@ const handleOverlayUpload = async (e) => {
     const onMove = (moveEv) => {
       const dxVideo = Math.round((moveEv.clientX - startX) * (1080 / 324));
       const dyVideo = Math.round((moveEv.clientY - startY) * (1920 / 576));
-      const MARGIN = 1080;
-      const newX = Math.max(-MARGIN, Math.min(1080 + MARGIN - ovl.w, initialX + dxVideo));
-      const newY = Math.max(-1920, Math.min(1920 + 1920 - ovl.h, initialY + dyVideo));
+      const MARGIN = FW;
+      const newX = Math.max(-MARGIN, Math.min(FW + MARGIN - ovl.w, initialX + dxVideo));
+      const newY = Math.max(-FH, Math.min(FH + FH - ovl.h, initialY + dyVideo));
       const updated = (editState?.overlays || []).map((o, i) =>
         i === idx ? { ...o, x: newX, y: newY } : o
       );
@@ -844,6 +907,33 @@ const handleOverlayUpload = async (e) => {
 
   // ── Bootstrap ──
 useEffect(() => {
+    let pollCancelled = false;
+    let pollTimer = null;
+
+    const pollEncoders = async (attempt = 0) => {
+      if (pollCancelled || attempt >= 10) return;
+      try {
+        const encR = await fetch(`${API}/encoders`).then(r => r.json());
+        if (pollCancelled) return;
+        const newEncoders = encR.encoders || ['libx264'];
+        setEncoders(newEncoders);
+        setConfig(prev => {
+          if (encR.best && encR.best !== 'libx264' &&
+              (!prev.export_encoder || prev.export_encoder === 'libx264')) {
+            return { ...prev, export_encoder: encR.best };
+          }
+          return prev;
+        });
+        if (encR.probing && attempt + 1 < 10) {
+          pollTimer = setTimeout(() => pollEncoders(attempt + 1), 2000);
+        }
+      } catch {
+        if (!pollCancelled && attempt + 1 < 10) {
+          pollTimer = setTimeout(() => pollEncoders(attempt + 1), 2000);
+        }
+      }
+    };
+
     (async () => {
       try {
         const [cfgR, fontsR, encR] = await Promise.all([
@@ -871,7 +961,12 @@ useEffect(() => {
           setMinScoreFilter(Number(cfgR.min_viral_score));
         }
         if (cfgR && cfgR.youtube_code_prefix) {
-          setYtCodePrefix(cfgR.youtube_code_prefix);
+          const cleanCfgPfx = sanitizePrefix(cfgR.youtube_code_prefix, 'COP');
+          setYtCodePrefix(cleanCfgPfx);
+          localStorage.setItem('ytCodePrefix', cleanCfgPfx);
+          if (cleanCfgPfx !== cfgR.youtube_code_prefix) {
+            updateCfg({ youtube_code_prefix: cleanCfgPfx });
+          }
         }
         setFonts(fontsR.fonts || []);
         setEncoders(encR.encoders || ['libx264']);
@@ -880,33 +975,24 @@ useEffect(() => {
         if (encR.best && encR.best !== 'libx264' && (!cfgR.export_encoder || cfgR.export_encoder === 'libx264')) {
           setConfig(p => ({ ...p, export_encoder: encR.best }));
         }
-      } catch {}
+        if (encR.probing !== false) {
+          pollTimer = setTimeout(() => pollEncoders(0), 1500);
+        }
+      } catch {
+        pollTimer = setTimeout(() => pollEncoders(0), 1500);
+      }
 
-  // ── Re-fetch encoders after 5s ──
-  // GPU probe runs async at startup (~2s),
-  // ── so the first fetch always returns libx264 before probe ──
-// completes.
-      setTimeout(async () => {
-        try {
-          const encR = await fetch(`${API}/encoders`).then(r => r.json());
-          const newEncoders = encR.encoders || ['libx264'];
-          setEncoders(newEncoders);
-  // ── Auto-upgrade to GPU encoder if probe found one ──
-setConfig(prev => {
-            if (encR.best && encR.best !== 'libx264' &&
-                (!prev.export_encoder || prev.export_encoder === 'libx264')) {
-              return { ...prev, export_encoder: encR.best };
-            }
-            return prev;
-          });
-        } catch {}
-      }, 5000);
   // ── Load title prompts presets list ──
 try {
         const prR = await fetch(`${API}/title_prompts`).then(r => r.json());
         setSavedPresets(prR.presets || []);
       } catch {}
     })();
+
+    return () => {
+      pollCancelled = true;
+      if (pollTimer) clearTimeout(pollTimer);
+    };
   }, []);
 
   const loadPromptPreset = async (name) => {
@@ -918,11 +1004,12 @@ try {
 
   const savePromptPreset = async () => {
     const n = savePresetName.trim();
-    if (!n || !titlePrompt.trim()) { alert('Nhập tên preset và nội dung prompt.'); return; }
+    if (!n || !titlePrompt.trim()) { notify('Nhập tên preset và nội dung prompt.', 'warning'); return; }
     await post('/title_prompts/save', { name: n, content: titlePrompt });
     const prR = await fetch(`${API}/title_prompts`).then(r => r.json());
     setSavedPresets(prR.presets || []);
     setSavePresetName('');
+    notify(`✅ Đã lưu preset prompt "${n}".`);
   };
 
   const deletePromptPreset = async (name) => {
@@ -937,15 +1024,16 @@ try {
   };
   const saveEditPreset = async () => {
     const n = editPresetName.trim();
-    if (!n) { alert('Nhập tên preset'); return; }
+    if (!n) { notify('Nhập tên preset trước khi lưu.', 'warning'); return; }
     // Exclude clip-specific title and title_lines from visual styling presets
     const { title: _t, title_lines: _tl, ...presetState } = editState;
     await post('/edit_presets/save', { name: n, state: presetState });
     setEditPresetName('');
     refreshEditPresets();
+    notify(`✅ Đã lưu style preset "${n}".`);
   };
   const loadEditPreset = async (name) => {
-    if (selEditIdx < 0) { alert('Chọn một clip trước'); return; }
+    if (selEditIdx < 0) { notify('Chọn một clip trước khi áp dụng preset.', 'warning'); return; }
     try {
       const r = await fetch(`${API}/edit_presets/${encodeURIComponent(name)}`).then(r => r.json());
       if (r.state) {
@@ -977,6 +1065,7 @@ try {
   const applyTitlePrompt = async () => {
     await post('/config', { title_prompt: titlePrompt || null });
     setConfig(p => ({ ...p, title_prompt: titlePrompt || null }));
+    notify('✅ Đã cập nhật prompt tạo tiêu đề!');
   };
 
   const regenTitle = async (idx) => {
@@ -1006,7 +1095,7 @@ try {
       }
     } catch (err) {
       const msg = err?.message || err;
-      alert(`Tạo lại tiêu đề thất bại: ${msg}`);
+      notify(`Tạo lại tiêu đề thất bại: ${msg}`, 'error');
       setEditQueue(prev => prev.map((item, i) => i === idx ? {
         ...item,
         title_error: true,
@@ -1022,12 +1111,12 @@ try {
       const res = await post('/edit_queue/retry_all_failed_titles', {});
       const data = await res.json();
       if (data.count > 0) {
-        alert(`🔄 Đang thử lại tạo tiêu đề AI cho ${data.count} clip lỗi (xoay key tự động)...`);
+        notify(`🔄 Đang thử lại tạo tiêu đề AI cho ${data.count} clip lỗi (xoay key tự động)...`, 'info');
       } else {
-        alert('Không có clip nào bị lỗi tiêu đề.');
+        notify('Không có clip nào bị lỗi tiêu đề.', 'info');
       }
     } catch (err) {
-      alert(`Lỗi: ${err?.message || err}`);
+      notify(`Lỗi: ${err?.message || err}`, 'error');
     }
   };
 
@@ -1110,12 +1199,17 @@ Rules:
         fetchBatches();
       }
     } catch (e) {
-      alert(`Lỗi chuyển cụm: ${e}`);
+      notify(`Lỗi chuyển cụm: ${e}`, 'error');
     }
   };
 
   const createNewBatch = async () => {
-    const name = prompt('Nhập tên cụm mới:', `Cụm ${batches.length + 1}`);
+    const name = await openPrompt({
+      title: 'Tạo cụm video mới',
+      message: 'Nhập tên cho cụm video mới:',
+      defaultValue: `Cụm ${batches.length + 1}`,
+      confirmLabel: 'Tạo cụm',
+    });
     if (!name || !name.trim()) return;
     try {
       const r = await post('/batches/create', { name: name.trim() });
@@ -1124,13 +1218,19 @@ Rules:
         await switchBatch(res.batch_id);
       }
     } catch (e) {
-      alert(`Lỗi tạo cụm: ${e}`);
+      notify(`Lỗi tạo cụm: ${e}`, 'error');
     }
   };
 
   const deleteBatch = async (id, e) => {
     e?.stopPropagation();
-    if (!confirm('Bạn có chắc muốn xóa cụm này không? Toàn bộ clip trong cụm này sẽ bị xóa khỏi hàng đợi.')) return;
+    const ok = await openConfirm({
+      title: 'Xóa cụm video',
+      message: 'Bạn có chắc muốn xóa cụm này không? Toàn bộ clip trong cụm này sẽ bị xóa khỏi hàng đợi.',
+      confirmLabel: 'Xóa cụm',
+      danger: true,
+    });
+    if (!ok) return;
     try {
       const r = await post('/batches/delete', { batch_id: id });
       const res = await r.json();
@@ -1141,10 +1241,10 @@ Rules:
         setSelEditIdxs(new Set());
         fetchBatches();
       } else {
-        alert(res.detail || 'Không thể xóa cụm');
+        notify(res.detail || 'Không thể xóa cụm', 'error');
       }
     } catch (err) {
-      alert(`Không thể xóa cụm: ${err}`);
+      notify(`Không thể xóa cụm: ${err}`, 'error');
     }
   };
 
@@ -1155,7 +1255,7 @@ Rules:
       setIsEditingBatchName(false);
       fetchBatches();
     } catch (e) {
-      alert(`Lỗi đổi tên cụm: ${e}`);
+      notify(`Lỗi đổi tên cụm: ${e}`, 'error');
     }
   };
 
@@ -1169,7 +1269,7 @@ Rules:
         await fetchBatches();
       }
     } catch (e) {
-      alert(`Lỗi chọn thư mục: ${e}`);
+      notify(`Lỗi chọn thư mục: ${e}`, 'error');
     }
   };
 
@@ -1177,12 +1277,25 @@ Rules:
     try { setExportProg(await fetch(`${API}/export/status`).then(r => r.json())); } catch {}
   }, []);
 
+  const fetchBulkCutStatus = React.useCallback(async () => {
+    try {
+      const d = await fetch(`${API}/candidates/bulk_cut_status`).then(r => r.json());
+      if (d && typeof d === 'object') setBulkCutProg(d);
+    } catch {}
+  }, []);
+
+  const isBulkCutting = sendAllVideosBusy || sendAllBusy || bulkCutProg.status === 'running' || bulkCutProg.status === 'stopping';
+  const isBulkStopping = bulkCutProg.status === 'stopping';
+  const bulkDone = bulkCutProg.completed ?? 0;
+  const bulkTotal = bulkCutProg.total || (sendAllBusy ? (selVideo?.candidates?.length || 0) : totalAllCandidates);
+  const bulkPct = bulkTotal > 0 ? Math.min(100, Math.round((bulkDone / bulkTotal) * 100)) : 0;
+
   // ── SSE connection — replaces interval polling ──────────────────────────────
   // Receives push events from server; falls back to a slow 30s safety poll.
   // During active analysis also runs a 3s poll for video status (frequent transitions).
   useEffect(() => {
     // Initial load
-    Promise.all([fetchVideos(), fetchQueue(), fetchBatches(), fetchExport(),
+    Promise.all([fetchVideos(), fetchQueue(), fetchBatches(), fetchExport(), fetchBulkCutStatus(),
       fetch(`${API}/logs?n=150`).then(r => r.json()).then(d => setLogs(d.logs || [])).catch(() => {})
     ]);
 
@@ -1213,6 +1326,26 @@ Rules:
           case 'export_changed':
             await fetchExport();
             break;
+          case 'bulk_cut_changed':
+            if (evt.data && typeof evt.data === 'object') {
+              setBulkCutProg(evt.data);
+            } else {
+              await fetchBulkCutStatus();
+            }
+            break;
+          case 'encoders_ready':
+            if (evt.data && Array.isArray(evt.data.encoders)) {
+              setEncoders(evt.data.encoders);
+              const bestEnc = evt.data.best;
+              if (bestEnc && bestEnc !== 'libx264') {
+                setConfig(prev => (
+                  !prev.export_encoder || prev.export_encoder === 'libx264'
+                    ? { ...prev, export_encoder: bestEnc }
+                    : prev
+                ));
+              }
+            }
+            break;
           // heartbeat / connected — no action needed
         }
       } catch {}
@@ -1224,7 +1357,7 @@ Rules:
 
     // 30s safety fallback poll — catches any events missed during SSE gaps/reconnects
     const fallbackIv = setInterval(() => {
-      Promise.all([fetchVideos(), fetchQueue(), fetchBatches(), fetchExport()]);
+      Promise.all([fetchVideos(), fetchQueue(), fetchBatches(), fetchExport(), fetchBulkCutStatus()]);
     }, 30_000);
 
     return () => { es.close(); clearInterval(fallbackIv); };
@@ -1236,6 +1369,13 @@ Rules:
     const iv = setInterval(fetchVideos, 3000);
     return () => clearInterval(iv);
   }, [isAnalyzing, fetchVideos]);
+
+  // Fast 1s fallback poll ONLY while bulk cut/download is active
+  useEffect(() => {
+    if (!isBulkCutting) return;
+    const iv = setInterval(fetchBulkCutStatus, 1000);
+    return () => clearInterval(iv);
+  }, [isBulkCutting, fetchBulkCutStatus]);
 
 
 
@@ -1257,7 +1397,7 @@ useEffect(() => { if (logRef.current) logRef.current.scrollTop = logRef.current.
             clip_path: currentEditItem.clip_path || currentEditItem.path || '',
             title: '',
             no_title: true,
-            width: 324, height: 576,
+            width: SW, height: SH,
             state: currentEditItem.state,
           }),
         });
@@ -1288,17 +1428,17 @@ return objectUrl;
         const rect = canvasRef.current.getBoundingClientRect();
         const normX = Math.max(0, Math.min(1, (e.clientX - rect.left) / (rect.width || 1)));
         const normY = Math.max(0, Math.min(1, (e.clientY - rect.top) / (rect.height || 1)));
-        setDrawCurrent({ x: normX * 324, y: normY * 576 });
+        setDrawCurrent({ x: normX * SW, y: normY * SH });
         return;
       }
       // ── Text-box drag (delta-based so box doesn't jump to cursor) ──
       if (dragActive.current && dragRect.current) {
-        const scaleY = 1920 / dragRect.current.height;
-        const scaleX = 1080 / dragRect.current.width;
+        const scaleY = FH / dragRect.current.height;
+        const scaleX = FW / dragRect.current.width;
         const deltaX = (e.clientX - dragStartPos.current.x) * scaleX;
         const deltaY = (e.clientY - dragStartPos.current.y) * scaleY;
-        const newY = Math.round(Math.max(0, Math.min(1900, dragStartText.current.y + deltaY)));
-        const newX = Math.round(Math.max(-500, Math.min(500, dragStartText.current.x + deltaX)));
+        const newY = Math.round(Math.max(0, Math.min(FH - 20, dragStartText.current.y + deltaY)));
+        const newX = Math.round(Math.max(-(FW / 2 - 40), Math.min(FW / 2 - 40, dragStartText.current.x + deltaX)));
         dragFinalText.current = { text_y: newY, text_x: newX };
         setEditQueue(prev => prev.map((item, i) =>
           i === selEditIdx ? { ...item, state: { ...item.state, text_y: newY, text_x: newX } } : item
@@ -1307,8 +1447,8 @@ return objectUrl;
 
       // ── Subtitle drag (delta-based, 100% unified with Title drag engine) ──
       if (subDragActive.current && dragRect.current) {
-        const scaleY = 1920 / dragRect.current.height;
-        const scaleX = 1080 / dragRect.current.width;
+        const scaleY = FH / dragRect.current.height;
+        const scaleX = FW / dragRect.current.width;
         const deltaX = (e.clientX - dragStartPos.current.x) * scaleX;
         const deltaY = (e.clientY - dragStartPos.current.y) * scaleY;
         const newMargin = Math.round(Math.max(20, Math.min(1800, dragStartSub.current.margin_v - deltaY)));
@@ -1331,8 +1471,8 @@ return objectUrl;
           const rect = canvasRef.current.getBoundingClientRect();
           const normX = Math.max(0, Math.min(1, (e.clientX - rect.left) / (rect.width || 1)));
           const normY = Math.max(0, Math.min(1, (e.clientY - rect.top) / (rect.height || 1)));
-          const endX = normX * 324;
-          const endY = normY * 576;
+          const endX = normX * SW;
+          const endY = normY * SH;
 
           const minX = Math.min(start.x, endX);
           const minY = Math.min(start.y, endY);
@@ -1385,7 +1525,7 @@ return objectUrl;
       const rect = canvasRef.current.getBoundingClientRect();
       const normX = Math.max(0, Math.min(1, (e.clientX - rect.left) / (rect.width || 1)));
       const normY = Math.max(0, Math.min(1, (e.clientY - rect.top) / (rect.height || 1)));
-      const pt = { x: normX * 324, y: normY * 576 };
+      const pt = { x: normX * SW, y: normY * SH };
       drawStartRef.current = pt;  // update ref immediately — closure in useEffect reads this
       setDrawStart(pt);
       setDrawCurrent(pt);
@@ -1395,8 +1535,8 @@ return objectUrl;
 
     // Hit-test click inside visible foreground video frame
     const rect = canvasRef.current.getBoundingClientRect();
-    const clickX = ((e.clientX - rect.left) / (rect.width || 1)) * 324;
-    const clickY = ((e.clientY - rect.top) / (rect.height || 1)) * 576;
+    const clickX = ((e.clientX - rect.left) / (rect.width || 1)) * SW;
+    const clickY = ((e.clientY - rect.top) / (rect.height || 1)) * SH;
     const vf = videoFrameRef.current;
 
     if (vf) {
@@ -1459,6 +1599,7 @@ return objectUrl;
       const CW = cvs.width;
       const CH = cvs.height;
       const st = editStateRef.current;
+      const { CW: dW, CH: dH } = frameDims(st?.frame);
 
       const effectiveVideoDur = (st?.video_trim_dur > 0 && st.video_trim_dur < (v.duration || duration || 9999))
         ? st.video_trim_dur
@@ -1540,8 +1681,8 @@ return objectUrl;
       const fgW = vw * containScale * wScale;
       const fgH = vh * containScale * hScale;
 
-      const xOffset = (videoX / 1080) * CW;
-      const yOffset = (videoY / 1920) * CH;
+      const xOffset = (videoX / dW) * CW;
+      const yOffset = (videoY / dH) * CH;
       const fgX = (CW - fgW) / 2 + xOffset;
       const fgY = (CH - fgH) / 2 + yOffset;
       // F1: persist video bounds so HTML handles + blur-box coords can be mapped
@@ -1624,7 +1765,7 @@ return objectUrl;
 
 
       // F1: Render blur boxes ON the canvas — actual blur from source video pixels
-      // Coordinates: box.x/y/w/h in 1080×1920 output-frame space; mapped → canvas px
+      // Coordinates: box.x/y/w/h in design-canvas (dW×dH) space; mapped → canvas px
       const nowT = v.currentTime ?? 0;
       for (const box of (st?.blur_boxes || [])) {
         if (box.tracked) continue;
@@ -1639,8 +1780,8 @@ return objectUrl;
           sx = box.x * vw;          sy = box.y * vh;
           sw = box.w * vw;          sh = box.h * vh;
         } else {
-          bx = (box.x / 1080) * CW;  by = (box.y / 1920) * CH;
-          bw = (box.w / 1080) * CW;  bh = (box.h / 1920) * CH;
+          bx = (box.x / dW) * CW;  by = (box.y / dH) * CH;
+          bw = (box.w / dW) * CW;  bh = (box.h / dH) * CH;
           sx = Math.max(0, ((bx - fgX) / fgW) * vw);
           sy = Math.max(0, ((by - fgY) / fgH) * vh);
           sw = Math.min(vw - sx, (bw / fgW) * vw);
@@ -1705,7 +1846,7 @@ return objectUrl;
 
     const buildCache = () => {
       if (!img.naturalWidth || !img.naturalHeight) return;
-      const CW = 324, CH = 576;
+      const CW = SW, CH = SH;
       const off = document.createElement('canvas');
       off.width = CW; off.height = CH;
       const ctx = off.getContext('2d');
@@ -1726,7 +1867,7 @@ return objectUrl;
     } else {
       img.onload = buildCache;
     }
-  }, [editState?.bg_image_path, editState?.bg_type, isPlaying, paintFrame]);
+  }, [editState?.bg_image_path, editState?.bg_type, isPlaying, paintFrame, SW, SH]);
 
   const currentTimeRef = useRef(currentTime);
   useEffect(() => {
@@ -1967,25 +2108,46 @@ const addFiles = async () => {
   const startAnalysis = async () => {
     const unanalyzed = (videos || []).filter(v => v.status !== 'done');
     if (videos.length > 0 && unanalyzed.length === 0) {
-      const reRun = window.confirm('Tất cả video trong danh sách đã được phân tích xong.\n\nBạn có muốn phân tích lại TOÀN BỘ danh sách không?');
+      const reRun = await openConfirm({
+        title: 'Phân tích lại toàn bộ?',
+        message: 'Tất cả video trong danh sách đã được phân tích xong.\n\nBạn có muốn phân tích lại TOÀN BỘ danh sách không?',
+        confirmLabel: 'Phân tích lại',
+      });
       if (!reRun) return;
-      const r = await post('/analyze/start', { mode: analysisMode, force_all: true });
-      if (!r.ok) { const d = await r.json(); alert(d.detail || 'Start failed'); }
+      const r = await post('/analyze/start', { mode: analysisMode, force_all: true, clip_duration: clipDuration });
+      if (!r.ok) { const d = await r.json(); notify(d.detail || 'Không thể khởi chạy phân tích', 'error'); }
       return;
     }
-    const r = await post('/analyze/start', { mode: analysisMode });
-    if (!r.ok) { const d = await r.json(); alert(d.detail || 'Start failed'); }
+    const r = await post('/analyze/start', { mode: analysisMode, clip_duration: clipDuration });
+    if (!r.ok) { const d = await r.json(); notify(d.detail || 'Không thể khởi chạy phân tích', 'error'); }
   };
-  const retryErrors  = () => post('/analyze/start', { mode: analysisMode, retry_errors: true });
+  const retryErrors  = () => post('/analyze/start', { mode: analysisMode, retry_errors: true, clip_duration: clipDuration });
   const stopAnalysis = () => post('/analyze/stop', {});
   const stopExport   = () => post('/export/stop', {});
-  // ── YouTube Direct Visual Analysis Handlers ──
-  const handleUpdatePrefix = (val) => {
-    const clean = (val || '').toUpperCase().replace(/[^A-Z0-9_\-]/g, '').slice(0, 8);
-    setYtCodePrefix(clean);
-    localStorage.setItem('ytCodePrefix', clean);
-    updateCfg({ youtube_code_prefix: clean || 'COP' });
+  const stopBulkCut  = async (e) => {
+    e?.stopPropagation();
+    setBulkCutProg(prev => ({ ...prev, status: 'stopping', current: 'Đang dừng tải/cắt…' }));
+    try {
+      await post('/candidates/stop_bulk_cut', {});
+    } catch {}
   };
+  // ── YouTube Direct Visual Analysis & Naming Mode Handlers ──
+  const handleUpdatePrefix = (val) => {
+    const fallbackPfx = config?.naming_mode === 'dong' ? 'Đ' : 'COP';
+    const clean = (val || '')
+      .replace(/[<>:"/\\|?*\x00-\x1f\s]/g, '')
+      .toLocaleUpperCase('vi-VN')
+      .slice(0, 12);
+    const sanitized = clean ? sanitizePrefix(clean, fallbackPfx) : '';
+    setYtCodePrefix(clean);
+    localStorage.setItem('ytCodePrefix', sanitized || fallbackPfx);
+    updateCfg({ youtube_code_prefix: sanitized || fallbackPfx });
+  };
+
+  const handleSwitchNamingMode = useCallback((nextMode) => {
+    const mode = nextMode === 'dong' ? 'dong' : 'default';
+    updateCfg({ naming_mode: mode });
+  }, [updateCfg]);
 
   const handleAnalyzeYouTube = async () => {
     const url = ytUrl.trim();
@@ -2001,7 +2163,7 @@ const addFiles = async () => {
     setYtDownloadedSet(new Set());
 
     try {
-      const res = await post('/youtube/analyze', { url, mode: ytMode, prefix: ytCodePrefix || 'COP' });
+      const res = await post('/youtube/analyze', { url, mode: ytMode, prefix: ytCodePrefix || 'COP', clip_duration: clipDuration });
       if (!res.ok) {
         const errData = await res.json().catch(() => ({ detail: 'Phân tích thất bại' }));
         throw new Error(errData.detail || 'Phân tích thất bại');
@@ -2058,7 +2220,12 @@ const addFiles = async () => {
 
   const handleApplyUpdateInApp = async (skipConfirm = false) => {
     if (!skipConfirm && !updateStatus?.force_update) {
-      if (!confirm(`Tải và cập nhật lên phiên bản ${updateStatus?.remote_version || 'mới'}?\nSau khi cập nhật xong, hãy khởi động lại ứng dụng để sử dụng.`)) return;
+      const ok = await openConfirm({
+        title: `Cập nhật lên v${updateStatus?.remote_version || 'mới'}`,
+        message: `Tải và cập nhật lên phiên bản ${updateStatus?.remote_version || 'mới'}?\nSau khi cập nhật xong, hãy khởi động lại ứng dụng để sử dụng.`,
+        confirmLabel: 'Cập nhật ngay',
+      });
+      if (!ok) return;
     }
     setUpdating(true);
     try {
@@ -2066,16 +2233,16 @@ const addFiles = async () => {
       if (res.ok) {
         const data = await res.json().catch(() => ({}));
         if (data.mode === 'launcher') {
-          alert(`🚀 Trình khởi chạy Launcher đã được kích hoạt để tải bản v${updateStatus?.remote_version || 'mới'} và xóa sạch bản cũ!\n\nVui lòng nhìn cửa sổ OpenCut Bodycam Studio trên màn hình máy tính để theo dõi tiến trình cập nhật.`);
+          notify(`🚀 Trình khởi chạy Launcher đã được kích hoạt để tải bản v${updateStatus?.remote_version || 'mới'} và xóa sạch bản cũ!\nVui lòng nhìn cửa sổ OpenCut Bodycam Studio trên màn hình máy tính để theo dõi tiến trình.`, 'success');
         } else {
-          alert('🎉 Cập nhật thành công! Vui lòng đóng và mở lại ứng dụng (hoặc bấm lại vào Launcher 1-click) để chạy phiên bản mới nhất.');
+          notify('🎉 Cập nhật thành công! Vui lòng đóng và mở lại ứng dụng (hoặc bấm Launcher 1-click) để chạy phiên bản mới nhất.', 'success');
         }
         checkAppUpdate();
       } else {
-        alert('Cập nhật chưa thành công. Vui lòng tắt ứng dụng và mở lại bằng file Launcher 1-Click để tự động nâng cấp.');
+        notify('Cập nhật chưa thành công. Vui lòng tắt ứng dụng và mở lại bằng file Launcher 1-Click để tự động nâng cấp.', 'warning');
       }
     } catch (e) {
-      alert(`Lỗi cập nhật: ${e.message}`);
+      notify(`Lỗi cập nhật: ${e.message}`, 'error');
     } finally {
       setUpdating(false);
     }
@@ -2087,19 +2254,19 @@ const addFiles = async () => {
     try {
       const text = await file.text();
       if (!text || text.length < 10) {
-        alert('File cookie trống hoặc không hợp lệ.');
+        notify('File cookie trống hoặc không hợp lệ.', 'warning');
         return;
       }
       const res = await post('/youtube/upload_cookies', { content: text, filename: file.name });
       if (res.ok) {
         await checkYtCookies();
-        alert('✅ Nạp cookies.txt thành công! Giờ bạn có thể tải video YouTube mà không sợ bị chặn.');
+        notify('✅ Nạp cookies.txt thành công! Giờ bạn có thể tải video YouTube mà không sợ bị chặn.', 'success');
       } else {
         const err = await res.json().catch(() => ({ detail: 'Lỗi nạp cookie' }));
-        alert(`Lỗi: ${err.detail}`);
+        notify(`Lỗi: ${err.detail}`, 'error');
       }
     } catch (err) {
-      alert(`Lỗi nạp file cookie: ${err.message}`);
+      notify(`Lỗi nạp file cookie: ${err.message}`, 'error');
     } finally {
       if (ytCookieFileInputRef.current) ytCookieFileInputRef.current.value = '';
     }
@@ -2113,13 +2280,13 @@ const addFiles = async () => {
         await checkYtCookies();
         setShowCookiePasteModal(false);
         setCookieInputText('');
-        alert('✅ Nạp cookies.txt thành công! Giờ bạn có thể tải video YouTube mà không sợ bị chặn.');
+        notify('✅ Nạp cookies.txt thành công! Giờ bạn có thể tải video YouTube mà không sợ bị chặn.', 'success');
       } else {
         const err = await res.json().catch(() => ({ detail: 'Lỗi nạp cookie' }));
-        alert(`Lỗi: ${err.detail}`);
+        notify(`Lỗi: ${err.detail}`, 'error');
       }
     } catch (err) {
-      alert(`Lỗi: ${err.message}`);
+      notify(`Lỗi: ${err.message}`, 'error');
     }
   };
 
@@ -2133,10 +2300,10 @@ const addFiles = async () => {
       const res = await post('/youtube/upload_cookies', { content: text.trim() });
       if (res.ok) {
         await checkYtCookies();
-        alert(`✅ Đã nạp Cookie YouTube trực tiếp từ Clipboard thành công! (${text.trim().length} bytes)`);
+        notify(`✅ Đã nạp Cookie YouTube trực tiếp từ Clipboard thành công! (${text.trim().length} bytes)`, 'success');
       } else {
         const err = await res.json().catch(() => ({ detail: 'Lỗi nạp cookie' }));
-        alert(`Lỗi: ${err.detail}`);
+        notify(`Lỗi: ${err.detail}`, 'error');
       }
     } catch (err) {
       // Browser blocked clipboard permission -> open manual paste modal
@@ -2145,13 +2312,19 @@ const addFiles = async () => {
   };
 
   const handleDeleteCookies = async () => {
-    if (!confirm('Bạn có chắc muốn xóa cookies.txt đã nạp?')) return;
+    const ok = await openConfirm({
+      title: 'Xóa file cookies.txt',
+      message: 'Bạn có chắc muốn xóa cookies.txt đã nạp?',
+      confirmLabel: 'Xóa cookies',
+      danger: true,
+    });
+    if (!ok) return;
     try {
       await fetch(`${API}/youtube/cookies`, { method: 'DELETE' });
       await checkYtCookies();
-      alert('Đã xóa cookies thành công.');
+      notify('Đã xóa cookies thành công.', 'success');
     } catch (err) {
-      alert(`Lỗi: ${err.message}`);
+      notify(`Lỗi: ${err.message}`, 'error');
     }
   };
 
@@ -2178,7 +2351,7 @@ const addFiles = async () => {
           }
           // Fallback: if running against an un-restarted backend, run smart multi-token batch matching in JS
           const lines = raw.split(/[\r\n,;\t]+/).map(s => s.trim()).filter(Boolean);
-          const codeOrUrlRe = /^(?:https?:\/\/\S+|[A-Za-z]{1,8}\d{4,10}(?:_[^\s]+)?|[A-Za-z0-9_\-]{11})$/;
+          const codeOrUrlRe = /^(?:https?:\/\/\S+|\p{L}[\p{L}\d]{0,11}\d{4,}(?:_[^\s]+)?|[A-Za-z0-9_\-]{11})$/u;
           const tokens = [];
           for (const ln of lines) {
             const parts = ln.split(/\s+/);
@@ -2200,29 +2373,50 @@ const addFiles = async () => {
           const notFound = [];
 
           for (const tok of tokens) {
-            const stem = tok.replace(/\.(mp4|mkv|mov|webm|avi)$/i, '').trim();
+            const stem = tok.replace(/\.(mp4|mkv|mov|webm|avi)$/i, '').trim().normalize('NFC');
+            const dongMatch = stem.match(/^(\p{L}[\p{L}\d]*\d{7,})_([^_\s.]{1,12})(?:_(.*))?$/u);
+            const dongCode = dongMatch ? `${dongMatch[1]}_${dongMatch[2]}`.toUpperCase() : '';
+            const isStrictDong = Boolean(dongMatch && /^[A-Za-z0-9\-]{1,6}$/.test(dongMatch[2]) && /\d/.test(dongMatch[2]) && (dongMatch[3] !== undefined || !stem.includes(' ')));
             const codeCand = (stem.includes('_') ? stem.split('_')[0] : stem).toUpperCase().replace(/_/g, '');
-            const qLow = tok.toLowerCase();
+            const qLow = tok.toLowerCase().normalize('NFC');
+            let matchedViaDong = '';
             const hits = allRecs.filter(rec => {
-              const cClean = (rec.asset_code || '').toUpperCase().replace(/_/g, '');
-              if (cClean && (cClean === codeCand || (codeCand.length >= cClean.length + 1 && codeCand.startsWith(cClean) && /^\d+$/.test(codeCand.slice(cClean.length))))) {
+              const dongCodes = Array.isArray(rec.dong_codes) ? rec.dong_codes : [];
+              const clipNames = Array.isArray(rec.clip_names) ? rec.clip_names : [];
+              if (dongCode) {
+                const hitDong = dongCodes.some(c => (c || '').toUpperCase().normalize('NFC') === dongCode) ||
+                  clipNames.some(cn => (cn || '').toUpperCase().normalize('NFC').startsWith(`${dongCode}_`));
+                if (hitDong) {
+                  matchedViaDong = dongCode;
+                  return true;
+                }
+                if (isStrictDong) return false;
+              }
+              const cClean = (rec.asset_code || '').toUpperCase().normalize('NFC').replace(/_/g, '');
+              if (cClean && (cClean === codeCand || (codeCand.length === cClean.length + 2 && codeCand.startsWith(cClean) && /^\d+$/.test(codeCand.slice(cClean.length))))) {
                 return true;
               }
               return (
                 (rec.asset_code || '').toLowerCase().includes(qLow) ||
                 (rec.yt_id || '').toLowerCase().includes(qLow) ||
                 (rec.title || '').toLowerCase().includes(qLow) ||
-                (rec.url || '').toLowerCase().includes(qLow)
+                (rec.url || '').toLowerCase().includes(qLow) ||
+                clipNames.some(cn => (cn || '').toLowerCase().includes(qLow))
               );
             });
             if (hits.length === 0) {
               notFound.push(tok);
             } else {
               for (const h of hits) {
-                const key = h.yt_id || h.asset_code;
+                const mc = matchedViaDong || '';
+                const key = `${h.yt_id || h.asset_code}_${mc}`;
                 if (!seen.has(key)) {
                   seen.add(key);
-                  matched.push(tokens.length > 1 ? { ...h, matched_query: tok } : h);
+                  matched.push({
+                    ...h,
+                    ...(mc ? { matched_code: mc } : {}),
+                    ...((tokens.length > 1 || mc) ? { matched_query: tok } : {}),
+                  });
                 }
               }
             }
@@ -2290,7 +2484,7 @@ const addFiles = async () => {
   const handleBatchAddYouTube = async (analyzeNow = false) => {
     const urls = parseYtUrls(ytBatchText);
     if (urls.length === 0) {
-      alert('Vui lòng dán ít nhất 1 link YouTube hợp lệ.');
+      notify('Vui lòng dán ít nhất 1 link YouTube hợp lệ.', 'warning');
       return;
     }
     setYtBatchBusy(true);
@@ -2303,7 +2497,7 @@ const addFiles = async () => {
       });
       if (res.ok) {
         const data = await res.json();
-        alert(`✅ Đã thêm ${data.added_count} video YouTube vào hàng đợi Tab 1!${analyzeNow ? ' Hệ thống đang phân tích...' : ''}`);
+        notify(`✅ Đã thêm ${data.added_count} video YouTube vào hàng đợi Tab 1!${analyzeNow ? ' Hệ thống đang phân tích…' : ''}`, 'success');
         setShowYtModal(false);
         setYtBatchText('');
         try {
@@ -2312,16 +2506,16 @@ const addFiles = async () => {
         } catch {}
       } else {
         const err = await res.json().catch(() => ({ detail: 'Lỗi thêm video YouTube' }));
-        alert(`Lỗi: ${err.detail}`);
+        notify(`Lỗi: ${err.detail}`, 'error');
       }
     } catch (e) {
-      alert(`Lỗi: ${e.message}`);
+      notify(`Lỗi: ${e.message}`, 'error');
     } finally {
       setYtBatchBusy(false);
     }
   };
 
-  const downloadSingleCandidate = async (cand, idx, switchTab = true) => {
+  const downloadSingleCandidate = async (cand, idx, switchTab = true, abortController = null) => {
     // Khởi tạo tiến trình giả lập mượt mà theo từng giai đoạn
     setYtDownloadingMap(prev => ({
       ...prev,
@@ -2367,7 +2561,7 @@ const addFiles = async () => {
         target: 'edit',
         prefix: ytCodePrefix || 'COP',
         clip_index: cand.id || (idx + 1),
-      });
+      }, abortController ? { signal: abortController.signal } : {});
       clearInterval(progressTimer);
 
       if (!res.ok) {
@@ -2392,18 +2586,24 @@ const addFiles = async () => {
       }
     } catch (err) {
       clearInterval(progressTimer);
+      if (err?.name === 'AbortError') {
+        return;
+      }
       const msg = err.message || '';
       setYtDownloadErrors(prev => ({ ...prev, [idx]: msg }));
       if (msg.includes('Sign in to confirm') || msg.includes('cookies.txt') || msg.toLowerCase().includes('bot') || msg.toLowerCase().includes('xác minh')) {
         setShowCookieGuide(true);
-        alert(`⚠️ Video này bị YouTube chặn hoặc yêu cầu đăng nhập (Sign in to confirm you're not a bot).\n\nVui lòng nạp file cookies.txt theo hướng dẫn màu vàng bên dưới để tải không bị chặn!`);
+        notify(`⚠️ Video này bị YouTube chặn hoặc yêu cầu đăng nhập (Sign in to confirm you're not a bot).\nVui lòng nạp file cookies.txt theo hướng dẫn để tải không bị chặn!`, 'warning');
       } else if (msg.includes('LỖI MẠNG') || msg.toLowerCase().includes('mất kết nối') || msg.toLowerCase().includes('timed out') || msg.toLowerCase().includes('connection')) {
-        alert(`📶 MẤT KẾT NỐI MẠNG HOẶC MẠNG BỊ RỚT:\n\n${msg}\n\nVui lòng kiểm tra lại mạng Internet/WiFi rồi bấm nút "Thử lại" ngay tại thẻ clip đó.`);
+        notify(`📶 Mất kết nối mạng: ${msg}\nVui lòng kiểm tra WiFi/Internet rồi bấm "Thử lại".`, 'error');
       } else {
-        alert(`Lỗi tải đoạn clip: ${msg}`);
+        notify(`Lỗi tải đoạn clip: ${msg}`, 'error');
       }
     } finally {
       clearInterval(progressTimer);
+      if (abortController) {
+        ytDownloadAllAbortRef.current.delete(abortController);
+      }
       setYtDownloadingMap(prev => {
         const copy = { ...prev };
         delete copy[idx];
@@ -2415,14 +2615,23 @@ const addFiles = async () => {
   const handleDownloadYtCandidate = async (cand, idx) => {
     if (ytDownloadingMap[idx]) return;
     if (Object.keys(ytDownloadingMap).length >= 3) {
-      alert("Hệ thống đang tải tối đa 3 luồng cùng lúc. Vui lòng chờ đoạn clip hiện tại hoàn thành!");
+      notify('Hệ thống đang tải tối đa 3 luồng cùng lúc. Vui lòng chờ đoạn clip hiện tại hoàn thành!', 'warning');
       return;
     }
     await downloadSingleCandidate(cand, idx, true);
   };
 
+  const stopDownloadAllYtCandidates = () => {
+    ytDownloadAllCancelRef.current = true;
+    for (const ctrl of Array.from(ytDownloadAllAbortRef.current)) {
+      try { ctrl.abort(); } catch {}
+    }
+    ytDownloadAllAbortRef.current.clear();
+  };
+
   const handleDownloadAllYtCandidates = async () => {
     if (ytDownloadAllBusy || ytCandidates.length === 0) return;
+    ytDownloadAllCancelRef.current = false;
     setYtDownloadAllBusy(true);
 
     const CONCURRENCY = 3;
@@ -2435,12 +2644,18 @@ const addFiles = async () => {
       return;
     }
 
+    setYtDownloadAllProg({ completed: 0, total: pending.length });
     let queue = [...pending];
     const worker = async () => {
-      while (queue.length > 0) {
+      while (queue.length > 0 && !ytDownloadAllCancelRef.current) {
         const item = queue.shift();
         if (!item) break;
-        await downloadSingleCandidate(item.cand, item.idx, false);
+        const ctrl = new AbortController();
+        ytDownloadAllAbortRef.current.add(ctrl);
+        await downloadSingleCandidate(item.cand, item.idx, false, ctrl);
+        if (!ytDownloadAllCancelRef.current) {
+          setYtDownloadAllProg(prev => ({ ...prev, completed: prev.completed + 1 }));
+        }
       }
     };
 
@@ -2451,6 +2666,7 @@ const addFiles = async () => {
     }
     await Promise.all(workers);
     setYtDownloadAllBusy(false);
+    setYtDownloadAllProg({ completed: 0, total: 0 });
   };
 
   const handleRedownloadClip = async (clip, idx) => {
@@ -2461,12 +2677,13 @@ const addFiles = async () => {
       const res = await post('/edit_queue/redownload', { clip_path: cp });
       if (res.ok) {
         await fetchQueue();
+        notify('✅ Đã tải lại clip thành công!');
       } else {
         const err = await res.json().catch(() => ({ detail: 'Lỗi tải lại clip' }));
-        alert(`❌ Lỗi tải lại clip:\n${err.detail}`);
+        notify(`❌ Lỗi tải lại clip:\n${err.detail}`, 'error');
       }
     } catch (e) {
-      alert(`❌ Lỗi kết nối máy chủ: ${e.message}`);
+      notify(`❌ Lỗi kết nối máy chủ: ${e.message}`, 'error');
     } finally {
       setRedownloadingMap(prev => {
         const copy = { ...prev };
@@ -2485,18 +2702,18 @@ const addFiles = async () => {
         const data = await res.json();
         await fetchQueue();
         if (data.fixed_count > 0 && data.failed_count === 0) {
-          alert(`✅ Đã tải lại thành công toàn bộ ${data.fixed_count} clip bị lỗi!`);
+          notify(`✅ Đã tải lại thành công toàn bộ ${data.fixed_count} clip bị lỗi!`, 'success');
         } else if (data.failed_count > 0) {
-          alert(`⚠️ Đã tải lại ${data.fixed_count} clip thành công, nhưng còn ${data.failed_count} clip lỗi:\n${(data.errors || []).join('\n')}`);
+          notify(`⚠️ Đã tải lại ${data.fixed_count} clip thành công, nhưng còn ${data.failed_count} clip lỗi:\n${(data.errors || []).join('\n')}`, 'warning');
         } else {
-          alert(data.message || 'Hoàn tất kiểm tra.');
+          notify(data.message || 'Hoàn tất kiểm tra.', 'info');
         }
       } else {
         const err = await res.json().catch(() => ({ detail: 'Lỗi tải lại hàng loạt' }));
-        alert(`❌ Lỗi: ${err.detail}`);
+        notify(`❌ Lỗi: ${err.detail}`, 'error');
       }
     } catch (e) {
-      alert(`❌ Lỗi kết nối: ${e.message}`);
+      notify(`❌ Lỗi kết nối: ${e.message}`, 'error');
     } finally {
       setIsRedownloadingAll(false);
     }
@@ -2515,6 +2732,7 @@ const addFiles = async () => {
       ytBatchTab={ytBatchTab} setYtBatchTab={setYtBatchTab}
       ytHistoryList={ytHistoryList}
       ytCodePrefix={ytCodePrefix} handleUpdatePrefix={handleUpdatePrefix}
+      config={config} updateCfg={updateCfg} onSwitchNamingMode={handleSwitchNamingMode}
       parseYtUrls={parseYtUrls}
       ytUrl={ytUrl} setYtUrl={setYtUrl}
       ytDupCheck={ytDupCheck}
@@ -2531,13 +2749,16 @@ const addFiles = async () => {
       ytError={ytError}
       ytInfo={ytInfo} ytCandidates={ytCandidates}
       ytDownloadAllBusy={ytDownloadAllBusy}
+      ytDownloadAllProg={ytDownloadAllProg}
       handleDownloadAllYtCandidates={handleDownloadAllYtCandidates}
+      stopDownloadAllYtCandidates={stopDownloadAllYtCandidates}
       ytDownloadedSet={ytDownloadedSet} ytDownloadingMap={ytDownloadingMap}
       ytDownloadErrors={ytDownloadErrors}
       handleDownloadYtCandidate={handleDownloadYtCandidate}
       showCookiePasteModal={showCookiePasteModal}
       cookieInputText={cookieInputText} setCookieInputText={setCookieInputText}
       handleSaveCookieText={handleSaveCookieText}
+      onNotify={notify}
     />
   );
 
@@ -2548,7 +2769,7 @@ const addFiles = async () => {
     try {
       // Dùng clip_duration của candidate nếu Story Mode (AI đã xác định), fallback về clipDuration (Short Mode)
       const cand = selVideo?.candidates?.[selCand];
-      const isStory = analysisMode === 'story' && cand?.clip_duration && cand.clip_duration !== 16;
+      const isStory = analysisMode !== 'short' && cand?.clip_duration && cand.clip_duration !== 16;
       const baseDuration = isStory ? cand.clip_duration : (clipDuration || 16);
       const trimDuration = Math.max(1, baseDuration + trimEnd - trimStart);
       const startTime = cand?.start_time || cand?.start_ts || '00:00:00';
@@ -2563,11 +2784,54 @@ const addFiles = async () => {
       const d = await r.json();
       if (r.ok) {
         setLastCutPath(d.output);
+        notify('✅ Đã cắt clip thành công!');
       } else {
-        alert(d.detail || 'Cut failed');
+        notify(d.detail || 'Cắt clip thất bại', 'error');
       }
-    } catch (e) { alert(String(e)); }
+    } catch (e) { notify(String(e), 'error'); }
     finally { setCutBusy(false); }
+  };
+
+  const _applyBulkCutResponse = (d, fallbackTotal, isAllVideos) => {
+    if (d.entries && Array.isArray(d.entries)) {
+      setEditQueue(prev => {
+        const newMap = new Map();
+        prev.forEach(item => newMap.set(item.clip_path || item.path, item));
+        d.entries.forEach(entry => newMap.set(entry.clip_path || entry.path, entry));
+        return Array.from(newMap.values());
+      });
+    }
+    const isCancelled = d.status === 'cancelled' || d.cancelled;
+    if (isCancelled) {
+      if (d.added_count > 0) {
+        setTimeout(() => {
+          setSelEditIdx(0);
+          setTab('edit');
+        }, 50);
+        notify(`⏹ Đã dừng tải/cắt theo yêu cầu! Đã lưu ${d.added_count}/${d.total || fallbackTotal} cảnh hoàn tất vào Tab 2.`, 'warning');
+      } else {
+        notify('⏹ Đã dừng tải/cắt theo yêu cầu (chưa có cảnh nào hoàn tất).', 'warning');
+      }
+      return;
+    }
+    if (d.added_count > 0) {
+      setTimeout(() => {
+        setSelEditIdx(0);
+        setTab('edit');
+      }, 50);
+      if (isAllVideos) {
+        notify(`⚡ Thành công! Đã cắt & chuyển ${d.added_count} cảnh của ${d.processed_videos || ''} video vào Tab 2!`, 'success');
+      } else {
+        notify(`⚡ Đã chuyển thành công ${d.added_count} cảnh vào Tab 2 (với Title #1)!`, 'success');
+      }
+    } else {
+      notify(
+        isAllVideos
+          ? 'Không có cảnh nào được thêm vào Tab 2. Vui lòng kiểm tra lại nhật ký.'
+          : 'Không có cảnh nào được thêm vào Tab 2. Vui lòng kiểm tra lại nhật ký hoặc kết nối.',
+        'warning'
+      );
+    }
   };
 
   // ── SEND ALL CANDIDATES TO TAB 2 (TITLE #1) ──
@@ -2575,10 +2839,19 @@ const addFiles = async () => {
     if (!selVideo) return;
     const cands = selVideo?.candidates || [];
     if (!cands.length) {
-      alert('Video chưa có cảnh (candidates) nào được AI phân tích.');
+      notify('Video chưa có cảnh (candidates) nào được AI phân tích.', 'warning');
       return;
     }
     setSendAllBusy(true);
+    setBulkCutProg({
+      status: 'running',
+      completed: 0,
+      added: 0,
+      failed: 0,
+      total: cands.length,
+      current: 'Đang khởi tạo…',
+      scope: 'single_video',
+    });
     try {
       const effDuration = Math.max(1, (clipDuration || 16) + trimEnd - trimStart);
       const r = await post('/candidates/send_all_to_edit', {
@@ -2589,45 +2862,41 @@ const addFiles = async () => {
       });
       const d = await r.json();
       if (r.ok) {
-        if (d.entries && Array.isArray(d.entries)) {
-          setEditQueue(prev => {
-            const newMap = new Map();
-            prev.forEach(item => newMap.set(item.clip_path || item.path, item));
-            d.entries.forEach(entry => newMap.set(entry.clip_path || entry.path, entry));
-            return Array.from(newMap.values());
-          });
-        }
-        if (d.added_count > 0) {
-          setTimeout(() => {
-            setSelEditIdx(0);
-            setTab('edit');
-          }, 50);
-          alert(`⚡ Đã chuyển thành công ${d.added_count} cảnh vào Tab 2 (với Title #1)!`);
-        } else {
-          alert('Không có cảnh nào được thêm vào Tab 2. Vui lòng kiểm tra lại log hoặc kết nối.');
-        }
+        _applyBulkCutResponse(d, cands.length, false);
       } else {
-        alert(d.detail || 'Không thể chuyển tất cả cảnh vào Tab 2');
+        notify(d.detail || 'Không thể chuyển tất cả cảnh vào Tab 2', 'error');
       }
     } catch (e) {
-      alert(String(e));
+      notify(String(e), 'error');
     } finally {
       setSendAllBusy(false);
+      await fetchBulkCutStatus();
     }
   };
 
   // ── SEND ALL CANDIDATES ACROSS ALL VIDEOS TO TAB 2 (TITLE #1) ──
   const sendAllVideosCandidatesToEdit = async () => {
     if (totalAllCandidates === 0) {
-      alert('Chưa có video nào trong danh sách có cảnh (candidates) được AI phân tích.');
+      notify('Chưa có video nào trong danh sách có cảnh (candidates) được AI phân tích.', 'warning');
       return;
     }
-    const confirmed = window.confirm(
-      `⚡ CẮT HÀNG LOẠT:\nBạn có chắc muốn tự động cắt toàn bộ ${totalAllCandidates} cảnh của TẤT CẢ các video trong danh sách sang Tab 2 (sử dụng Title #1)?`
-    );
+    const confirmed = await openConfirm({
+      title: 'Cắt & Chuyển hàng loạt',
+      message: `Bạn có chắc muốn tự động cắt toàn bộ ${totalAllCandidates} cảnh của TẤT CẢ các video trong danh sách sang Tab 2 (sử dụng Title #1)?`,
+      confirmLabel: `Cắt ${totalAllCandidates} cảnh`,
+    });
     if (!confirmed) return;
 
     setSendAllVideosBusy(true);
+    setBulkCutProg({
+      status: 'running',
+      completed: 0,
+      added: 0,
+      failed: 0,
+      total: totalAllCandidates,
+      current: 'Đang chuẩn bị danh sách cảnh…',
+      scope: 'all_videos',
+    });
     try {
       const effDuration = Math.max(1, (clipDuration || 16) + trimEnd - trimStart);
       const r = await post('/candidates/send_all_videos_to_edit', {
@@ -2637,38 +2906,22 @@ const addFiles = async () => {
       });
       const d = await r.json();
       if (r.ok) {
-        if (d.entries && Array.isArray(d.entries)) {
-          setEditQueue(prev => {
-            const newMap = new Map();
-            prev.forEach(item => newMap.set(item.clip_path || item.path, item));
-            d.entries.forEach(entry => newMap.set(entry.clip_path || entry.path, entry));
-            return Array.from(newMap.values());
-          });
-        }
-        if (d.added_count > 0) {
-          setTimeout(() => {
-            setSelEditIdx(0);
-            setTab('edit');
-          }, 50);
-          alert(`⚡ Thành công! Đã cắt & chuyển ${d.added_count} cảnh của ${d.processed_videos || ''} video vào Tab 2!`);
-        } else {
-          alert('Không có cảnh nào được thêm vào Tab 2. Vui lòng kiểm tra lại log.');
-        }
+        _applyBulkCutResponse(d, totalAllCandidates, true);
       } else {
-        alert(d.detail || 'Không thể cắt tất cả cảnh của các video');
+        notify(d.detail || 'Không thể cắt tất cả cảnh của các video', 'error');
       }
     } catch (e) {
-      alert(String(e));
+      notify(String(e), 'error');
     } finally {
       setSendAllVideosBusy(false);
+      await fetchBulkCutStatus();
     }
   };
 
-  // ── SEND TO ──
-  // EDIT: push cut clip + selected title into edit queue (Tab 2)
+  // ── SEND TO EDIT: push cut clip + selected title into edit queue (Tab 2)
   const sendToEdit = async () => {
-    if (!lastCutPath) { alert('Cut a clip first.'); return; }
-    if (!selTitle.trim()) { alert('Click a title to select it first.'); return; }
+    if (!lastCutPath) { notify('Hãy cắt cảnh trước khi gửi sang Tab 2.', 'warning'); return; }
+    if (!selTitle.trim()) { notify('Vui lòng chọn một tiêu đề ở trên trước.', 'warning'); return; }
     const cand = selVideo?.candidates?.[selCand];
     const suggested = cand?.suggested_titles || [];
     const r = await post('/edit_queue/add', {
@@ -2679,8 +2932,6 @@ const addFiles = async () => {
     });
     if (r.ok) {
       const d = await r.json();
-  // ── Server returns entry ──
-  // directly; fall back to constructing it locally if missing
       const entry = d.entry || {
         clip_path: lastCutPath, path: lastCutPath,
         name: lastCutPath.split(/[\\/]/).pop(),
@@ -2688,48 +2939,49 @@ const addFiles = async () => {
         suggested_titles: suggested,
         state: { ...DEF },
       };
-  // ── Avoid race with ──
-  // polling: update local state directly from POST response
       let nextIdx = 0;
       setEditQueue(prev => {
         const without = prev.filter(c => (c.clip_path || c.path) !== entry.clip_path);
-        nextIdx = without.length; // ── new item lands at this index ────────────────────────────────────────────────────────
-return [...without, entry];
+        nextIdx = without.length;
+        return [...without, entry];
       });
-  // ── Defer index ──
-  // ── has already been processed before selEditIdx is ──
-// evaluated.
       setTimeout(() => {
         setSelEditIdx(nextIdx);
         setTab('edit');
       }, 50);
     } else {
       const d = await r.json().catch(() => ({}));
-      alert(`Send to Edit failed: ${d.detail || r.status}`);
+      notify(`Gửi sang Tab 2 thất bại: ${d.detail || r.status}`, 'error');
     }
   };
 
-  // ── Export all clips from Edit Queue ──
-  // each clip uses its OWN state+title
-  // ── Uses ──
-
-
-  const startExport = async () => {
-    if (!editQueue.length) { alert('No clips in Edit queue.'); return; }
+  // ── Export clips from Edit Queue (supports Resume Export via onlyUnexported) ──
+  const startExport = useCallback(async ({ onlyUnexported = false } = {}) => {
+    if (!editQueue.length) { notify('Không có clip nào trong Hàng đợi để xuất.', 'warning'); return; }
+    const dongStart = Math.max(1, parseInt(config?.dong_start_index ?? 1, 10) || 1);
+    const indexedClips = editQueue
+      .map((c, origIdx) => ({ c, origIdx }))
+      .filter(({ c }) => !onlyUnexported || !c?.exported);
+    const targetClips = indexedClips.map(({ c }) => c);
+    if (onlyUnexported && targetClips.length === 0) {
+      notify('Tất cả video trong cụm hiện tại đã được xuất rồi.', 'info');
+      return;
+    }
     try {
-      // Generate canvas PNG overlays and timed custom text PNGs for every clip concurrently
+      // Generate canvas PNG overlays and timed custom text PNGs for target clips concurrently
       const [overlays, timedOverlays] = await Promise.all([
-        Promise.all(editQueue.map(c => buildTitleOverlayBlob(c).catch(() => null))),
-        Promise.all(editQueue.map(c => buildTimedCustomTextBlobs(c).catch(() => []))),
+        Promise.all(targetClips.map(c => buildTitleOverlayBlob(c).catch(() => null))),
+        Promise.all(targetClips.map(c => buildTimedCustomTextBlobs(c).catch(() => []))),
       ]);
 
       const r = await post('/export/queue', {
-        items: editQueue.map((c, i) => ({
+        items: indexedClips.map(({ c, origIdx }, i) => ({
           clip_path:           c.clip_path || c.path,
           title:               c.title || '',
           state:               { ...DEF, ...(c.state || {}) },
           title_overlay_b64:   overlays[i] || null,
           timed_text_overlays: timedOverlays[i] || [],
+          seq_index:           dongStart + origIdx,
         })),
         threads:    config.export_threads || 2,
         crf:        config.export_crf || 20,
@@ -2737,42 +2989,107 @@ return [...without, entry];
         encoder:    config.export_encoder || 'libx264',
         resolution: config.export_resolution || '1080x1920',
         fps:        config.export_fps || null,
+        skip_exported: Boolean(onlyUnexported),
+        naming_cfg: {
+          naming_mode: config.naming_mode || 'default',
+          dong_prefix: config.dong_prefix ?? 'Đ',
+          youtube_code_prefix: ytCodePrefix || 'COP',
+          dong_day: config.dong_day || '',
+          dong_month: config.dong_month || '',
+          dong_start_index: Math.max(1, parseInt(config.dong_start_index ?? 1, 10) || 1),
+          dong_sub_code: config.dong_sub_code ?? '01',
+        },
       });
       const d = await r.json();
       if (r.ok) {
-        alert(`🚀 Export started for ${editQueue.length} clip(s)!\nWatch progress in status bar at the bottom.`);
+        if (d.status === 'nothing_to_export') {
+          notify('Tất cả video trong cụm hiện tại đã được xuất rồi.', 'info');
+        } else {
+          notify(`🚀 Đã bắt đầu xuất ${d.total ?? targetClips.length} clip! Theo dõi tiến trình ở thanh trên.`, 'success');
+        }
       } else {
-        alert(`Export failed: ${d.detail || 'Error'}`);
+        notify(`Xuất thất bại: ${d.detail || 'Lỗi'}`, 'error');
       }
     } catch (e) {
-      alert(`Export error: ${String(e)}`);
+      notify(`Lỗi xuất: ${String(e)}`, 'error');
     }
-  };
+  }, [editQueue, config, ytCodePrefix, notify]);
 
-  const startExportAllBatches = async () => {
+  const startExportAllBatches = useCallback(async ({ onlyUnexported = false } = {}) => {
     const totalClips = batches.reduce((acc, b) => acc + (b.count || 0), 0);
-    if (totalClips === 0) { alert('Không có clip nào trong tất cả các cụm để xuất.'); return; }
-    if (!confirm(`Bạn có muốn xuất tất cả ${batches.length} cụm với tổng cộng ${totalClips} clip không?\nMỗi cụm sẽ tự động xuất vào thư mục riêng tương ứng.`)) return;
+    if (totalClips === 0) { notify('Không có clip nào trong tất cả các cụm để xuất.', 'warning'); return; }
+    const totalExported = batches.reduce((acc, b) => acc + (b.exported_count || 0), 0);
+    const remainingClips = Math.max(0, totalClips - totalExported);
+    if (onlyUnexported && remainingClips === 0) {
+      notify('Tất cả video ở tất cả các cụm đều đã được xuất.', 'info');
+      return;
+    }
+    const targetCount = onlyUnexported ? remainingClips : totalClips;
+    const ok = await openConfirm(
+      onlyUnexported
+        ? {
+            title: 'Xuất tiếp các cụm còn lại',
+            message: `Chỉ xuất ${remainingClips} clip chưa xuất qua các cụm (bỏ qua ${totalExported} clip đã xuất)?`,
+            confirmLabel: `Xuất tiếp (${remainingClips})`,
+          }
+        : {
+            title: `Xuất tất cả ${batches.length} cụm`,
+      message: `Bạn có muốn xuất tất cả ${batches.length} cụm với tổng cộng ${totalClips} clip không?\nMỗi cụm sẽ tự động xuất vào thư mục riêng tương ứng.`,
+      confirmLabel: 'Bắt đầu xuất tất cả',
+    });
+    if (!ok) return;
 
     try {
       const r = await post('/export/all_batches', {
-        threads:    config.export_threads || 2,
-        crf:        config.export_crf || 20,
-        preset:     config.export_preset || 'fast',
-        encoder:    config.export_encoder || 'libx264',
-        resolution: config.export_resolution || '1080x1920',
-        fps:        config.export_fps || null,
+        threads:       config.export_threads || 2,
+        crf:           config.export_crf || 20,
+        preset:        config.export_preset || 'fast',
+        encoder:       config.export_encoder || 'libx264',
+        resolution:    config.export_resolution || '1080x1920',
+        fps:           config.export_fps || null,
+        skip_exported: Boolean(onlyUnexported),
+        naming_cfg: {
+          naming_mode: config.naming_mode || 'default',
+          dong_prefix: config.dong_prefix ?? 'Đ',
+          youtube_code_prefix: ytCodePrefix || 'COP',
+          dong_day: config.dong_day || '',
+          dong_month: config.dong_month || '',
+          dong_start_index: Math.max(1, parseInt(config.dong_start_index ?? 1, 10) || 1),
+          dong_sub_code: config.dong_sub_code ?? '01',
+        },
       });
       const d = await r.json();
       if (r.ok) {
-        alert(`🚀 Đã bắt đầu xuất tất cả ${batches.length} cụm (${totalClips} clip)!\nTheo dõi tiến độ ở thanh trạng thái bên dưới.`);
+        if (d.status === 'nothing_to_export') {
+          notify('Tất cả video ở tất cả các cụm đều đã được xuất.', 'info');
+        } else {
+          notify(`🚀 Đã bắt đầu xuất ${targetCount} clip qua ${batches.length} cụm! Theo dõi tiến độ ở thanh trên.`, 'success');
+        }
       } else {
-        alert(`Lỗi xuất: ${d.detail || 'Error'}`);
+        notify(`Lỗi xuất: ${d.detail || 'Lỗi'}`, 'error');
       }
     } catch (e) {
-      alert(`Export error: ${String(e)}`);
+      notify(`Lỗi xuất: ${String(e)}`, 'error');
     }
-  };
+  }, [batches, config, ytCodePrefix, notify, openConfirm]);
+
+  const resetExportedStatus = useCallback(async (batchId = null, clipPaths = null) => {
+    try {
+      const r = await post('/edit_queue/reset_exported', {
+        batch_id: batchId,
+        clip_paths: clipPaths,
+      });
+      const d = await r.json().catch(() => ({}));
+      if (r.ok) {
+        await Promise.all([fetchQueue(), fetchBatches()]);
+        notify(`↺ Đã đặt lại trạng thái Đã xuất (${d.reset_count || 0} clip).`, 'info');
+      } else {
+        notify(`Không thể đặt lại: ${d.detail || r.status}`, 'error');
+      }
+    } catch (e) {
+      notify(`Lỗi đặt lại trạng thái: ${String(e)}`, 'error');
+    }
+  }, [fetchQueue, fetchBatches, notify]);
 
   const reanalyzeVideo = async (path, e) => {
     e?.stopPropagation();
@@ -2782,10 +3099,10 @@ return [...without, entry];
       if (r.ok) {
         await fetchVideos();
       } else {
-        alert(d.detail || 'Lỗi phân tích lại video');
+        notify(d.detail || 'Lỗi phân tích lại video', 'error');
       }
     } catch (err) {
-      alert(`Lỗi: ${err}`);
+      notify(`Lỗi: ${err}`, 'error');
     }
   };
 
@@ -2797,7 +3114,7 @@ return [...without, entry];
     const files = Array.from(e.dataTransfer?.files || []);
     if (!files.length) return;
     const videoFiles = files.filter(f => /\.(mp4|mkv|mov|avi|ts)$/i.test(f.name));
-    if (!videoFiles.length) { alert('Please drop valid video files (.mp4, .mkv, .mov, .avi, .ts).'); return; }
+    if (!videoFiles.length) { notify('Vui lòng kéo thả file video hợp lệ (.mp4, .mkv, .mov, .avi, .ts).', 'warning'); return; }
 
     const formData = new FormData();
     videoFiles.forEach(f => formData.append('files', f));
@@ -2807,7 +3124,7 @@ return [...without, entry];
         const vR = await fetch(`${API}/videos`).then(res => res.json());
         setVideos(vR.videos || []);
       }
-    } catch (err) { alert(`Upload error: ${err}`); }
+    } catch (err) { notify(`Lỗi tải video lên: ${err}`, 'error'); }
   };
 
   const handleDropTab2 = async (e) => {
@@ -2816,18 +3133,18 @@ return [...without, entry];
     const files = Array.from(e.dataTransfer?.files || []);
     if (!files.length) return;
     const videoFiles = files.filter(f => /\.(mp4|mkv|mov|avi|ts)$/i.test(f.name));
-    if (!videoFiles.length) { alert('Please drop valid video files (.mp4, .mkv, .mov, .avi, .ts).'); return; }
+    if (!videoFiles.length) { notify('Vui lòng kéo thả file video hợp lệ (.mp4, .mkv, .mov, .avi, .ts).', 'warning'); return; }
 
     const formData = new FormData();
     videoFiles.forEach(f => formData.append('files', f));
     try {
       if (config.direct_import_gen_title !== false) {
-        alert(`✨ Đang thêm trực tiếp: Gemini AI đang tạo tiêu đề cho ${videoFiles.length} video...\nClip sẽ xuất hiện trong Edit Queue sau giây lát.`);
+        notify(`✨ Đang thêm trực tiếp: Gemini AI đang tạo tiêu đề cho ${videoFiles.length} video… Clip sẽ xuất hiện trong Hàng đợi sau giây lát.`, 'info');
       } else {
-        alert(`✨ Đang thêm trực tiếp ${videoFiles.length} video vào Edit Queue (để trống tiêu đề)...`);
+        notify(`✨ Đang thêm trực tiếp ${videoFiles.length} video vào Hàng đợi (để trống tiêu đề)…`, 'info');
       }
       await fetch(`${API}/edit_queue/upload_direct`, { method: 'POST', body: formData });
-    } catch (err) { alert(`Lỗi import: ${err}`); }
+    } catch (err) { notify(`Lỗi import: ${err}`, 'error'); }
   };
 
   // ── Sync current ──
@@ -2939,2349 +3256,69 @@ const errLogs    = logs.filter(l => l.level === 'error').length;
     return () => window.removeEventListener('keydown', onKey);
   }, [tab, selVideo, selCand, cutBusy, videos, cutClip]);
 
-  // ── TAB ──
-  // 1: Analyze & Select ??????????????????????????????????????????????????????????????????????????????????????????????
-  const AnalyzeTab = () => (
-    <div className="flex flex-1 overflow-hidden">
+  const handleOpenYtBatchModal = useCallback(() => {
+    setShowYtModal(true);
+    setYtBatchTab('batch');
+  }, []);
+  const handleOpenSupportModal = useCallback(() => setShowSupportModal(true), []);
+  const handleCloseSupportModal = useCallback(() => setShowSupportModal(false), []);
+  const handleCopyZaloPhone = useCallback(() => {
+    navigator.clipboard.writeText('0372859185');
+    setCopiedZaloPhone(true);
+    notify('✅ Đã sao chép SĐT Zalo 0372859185!');
+    setTimeout(() => setCopiedZaloPhone(false), 2000);
+  }, [notify]);
+  const handlePickEditFiles = useCallback(() => post('/dialog/pick_edit_files'), []);
+  const handleClearQueue = useCallback(() => {
+    post('/edit_queue/clear', {}).then(() => {
+      setEditQueue([]);
+      setSelEditIdx(-1);
+      setSelEditIdxs(new Set());
+    });
+  }, []);
+  const handleResetTitlePrompt = useCallback(() => {
+    setTitlePrompt('');
+    post('/config', { title_prompt: null });
+    setConfig((p) => ({ ...p, title_prompt: null }));
+  }, []);
 
-      {/* ── Left Sidebar  ── */}
-      <div className="w-60 shrink-0 border-r border-[#23283a] flex flex-col bg-[#10121a] text-xs">
-
-        {/* ── API Keys ── */}
-        <div className="border-b border-[#23283a] bg-[#0e1017]">
-          <button onClick={() => setShowKeys(p => !p)}
-            className="w-full flex items-center gap-2 px-3 py-2 text-[10px] font-bold text-slate-300 uppercase tracking-wider hover:text-white transition">
-            <Key className="w-3 h-3 text-indigo-400" />API Keys
-            <ChevronRight className={`w-3 h-3 ml-auto transition-transform ${showKeys ? 'rotate-90' : ''}`} />
-          </button>
-          {showKeys && (
-            <div className="px-3 pb-3 space-y-2">
-              <select value={config.model_name || 'gemini-3.5-flash-lite'} onChange={e => updateCfg({ model_name: e.target.value })}
-                className="w-full bg-gray-900 border border-gray-800 rounded-lg px-2 py-1.5 text-[10px] text-gray-200 outline-none">
-                <option value="gemini-3.1-flash-lite">Gemini 3.1 Flash Lite ⚡</option>
-                <option value="gemini-3.5-flash-lite">Gemini 3.5 Flash Lite</option>
-              </select>
-
-              {/* Analysis parallel streams */}
-              <div className="flex items-center justify-between py-1 border-t border-gray-800/50">
-                <div>
-                  <p className="text-[9px] text-gray-400 font-semibold">Analysis Streams</p>
-                  <p className="text-[8px] text-gray-600">Videos analyzed at once</p>
-                </div>
-                <div className="flex items-center gap-1">
-                  <input type="range" min={1} max={5} step={1}
-                    value={config.analysis_parallel ?? 3}
-                    onChange={e => updateCfg({ analysis_parallel: parseInt(e.target.value) })}
-                    className="w-16 accent-indigo-500" />
-                  <span className="text-[10px] text-indigo-300 w-3 text-center">{config.analysis_parallel ?? 3}</span>
-                </div>
-              </div>
-
-              {/* CTA Toggle ?? persisted to config so backend reads it before each analysis run */}
-              <div className="flex items-center justify-between py-1 border-t border-gray-800/50">
-                <div>
-                  <p className="text-[9px] text-gray-400 font-semibold">CTA at end of title</p>
-                  <p className="text-[8px] text-gray-600">👉 Follow for more!</p>
-                </div>
-                <button
-                  id="cta-toggle-btn"
-                  onClick={() => updateCfg({ include_cta: !config.include_cta })}
-                  className={`relative w-8 h-4 rounded-full transition-colors duration-200 focus:outline-none ${
-                    config.include_cta ? 'bg-indigo-600' : 'bg-gray-700'
-                  }`}
-                >
-                  <span className={`absolute top-0.5 w-3 h-3 rounded-full bg-white shadow transition-transform duration-200 ${
-                    config.include_cta ? 'translate-x-4' : 'translate-x-0.5'
-                  }`} />
-                </button>
-              </div>
-
-              <div className="flex items-center justify-between mt-1 mb-1">
-                <span className="text-[8.5px] text-gray-400 font-medium">Gemini API Keys</span>
-                <button
-                  type="button"
-                  onClick={() => {
-                    const raw = prompt("Dán danh sách API Keys (mỗi dòng 1 key, hoặc cách nhau bởi dấu phẩy):");
-                    if (!raw) return;
-                    const keys = raw.split(/[\r\n,;]+/).map(k => k.trim()).filter(k => k.length > 5);
-                    if (keys.length > 0) {
-                      const current = (config.api_keys || []).filter(k => k && k.trim());
-                      const merged = Array.from(new Set([...current, ...keys]));
-                      updateCfg({ api_keys: merged });
-                      alert(`Đã thêm ${keys.length} API key(s) thành công!`);
-                    }
-                  }}
-                  className="text-[8px] text-indigo-400 hover:text-indigo-300 hover:underline flex items-center gap-0.5"
-                  title="Dán nhiều API key cùng một lúc">
-                  📋 Dán hàng loạt
-                </button>
-              </div>
-
-              {(config.api_keys || ['']).map((k, i) => (
-                <div key={i} className="flex gap-1">
-                  <input type="password" value={k} placeholder={`#${i + 1} AIzaSy…`}
-                    onPaste={e => {
-                      const text = e.clipboardData?.getData('text');
-                      if (!text) return;
-                      const keys = text.split(/[\r\n,;]+/).map(x => x.trim()).filter(x => x.length > 5);
-                      if (keys.length > 1) {
-                        e.preventDefault();
-                        const current = (config.api_keys || []).filter((_, j) => j !== i && _.trim());
-                        const merged = Array.from(new Set([...current, ...keys]));
-                        updateCfg({ api_keys: merged });
-                      }
-                    }}
-                    onChange={e => { const a = [...config.api_keys]; a[i] = e.target.value; updateCfg({ api_keys: a }); }}
-                    className="flex-1 bg-gray-900 border border-gray-800 rounded-lg px-2 py-1 text-[9px] font-mono text-gray-300 outline-none focus:border-indigo-500" />
-                  <button onClick={() => updateCfg({ api_keys: [...config.api_keys, ''] })}
-                    className="text-indigo-400 p-1 hover:bg-gray-800 rounded"><Plus className="w-2.5 h-2.5" /></button>
-                  {config.api_keys.length > 1 &&
-                    <button onClick={() => updateCfg({ api_keys: config.api_keys.filter((_, j) => j !== i) })}
-                      className="text-red-500 p-1 hover:bg-gray-800 rounded"><Trash2 className="w-2.5 h-2.5" /></button>}
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
-
-
-        {/* ── Input Videos ── */}
-        <div className="flex items-center justify-between px-3 py-2 border-b border-gray-800/50">
-          <span className="text-[9px] font-bold text-gray-500 uppercase tracking-widest">Input Videos</span>
-          <div className="flex gap-1 items-center">
-            <button
-              onClick={() => { setShowYtModal(true); setYtBatchTab('batch'); }}
-              className="px-1.5 py-0.5 bg-red-950/40 hover:bg-red-900/60 border border-red-800/50 rounded text-red-300 flex items-center gap-1 text-[8.5px] font-semibold transition"
-              title="Nhập danh sách link YouTube để phân tích hàng loạt như local"
-            >
-              <Youtube className="w-2.5 h-2.5 text-red-500" /> + List YouTube
-            </button>
-            <button onClick={addFiles} className="p-1 hover:bg-gray-800 rounded text-indigo-400" title="Select Files"><Plus className="w-3 h-3" /></button>
-            <button onClick={clearAll} className="p-1 hover:bg-gray-800 rounded text-red-500" title="Clear all"><Trash2 className="w-3 h-3" /></button>
-          </div>
-        </div>
-        <div className="flex-1 overflow-y-auto p-1" onDragOver={e => e.preventDefault()} onDrop={handleDropTab1}>
-          {videos.length === 0
-            ? <button onClick={addFiles} className="w-full h-24 border-2 border-dashed border-gray-800/80 rounded-xl p-3 flex flex-col items-center justify-center gap-1 text-gray-600 hover:text-indigo-400 hover:border-indigo-500/40 transition text-[9px]">
-              <Plus className="w-5 h-5 text-indigo-400" />
-              <span>Select Files or Drag & Drop videos here</span>
-            </button>
-            : videos.map(v => (
-              <div key={v.path} onClick={() => { setSelVideo(v); setSelCand(0); setSelTitle(''); setLastCutPath(''); }}
-                className={`px-2.5 py-1.5 border-b border-gray-800/30 cursor-pointer transition flex items-center gap-1.5 ${selVideo?.path === v.path ? 'bg-indigo-600/20' : 'hover:bg-gray-800/40'}`}>
-                <div className="flex-1 overflow-hidden">
-                  <div className="flex items-center gap-1">
-                    {v.is_youtube && (
-                      <span className="px-1 py-0.2 bg-red-600/30 text-red-400 border border-red-500/30 text-[7.5px] font-bold rounded shrink-0">
-                        YT
-                      </span>
-                    )}
-                    <p className="text-[10px] font-medium truncate text-gray-100" title={v.name}>{v.name}</p>
-                  </div>
-                  <Badge status={v.status} />
-                </div>
-                <button onClick={e => reanalyzeVideo(v.path, e)} className="shrink-0 text-gray-600 hover:text-amber-400 p-0.5" title="Phân tích lại video này">
-                  <RefreshCw className="w-2.5 h-2.5" />
-                </button>
-                <button onClick={e => { e.stopPropagation(); removeVideo(v.path); }} className="shrink-0 text-gray-700 hover:text-red-400 p-0.5">
-                  <Trash2 className="w-2.5 h-2.5" />
-                </button>
-              </div>
-            ))}
-        </div>
-
-        {/* ── Output folder ── */}
-        <div className="border-t border-gray-800/60 px-3 py-2 space-y-1.5">
-          <div className="flex items-center justify-between">
-            <p className="text-[9px] text-gray-600 uppercase tracking-widest">Output Folder</p>
-            <button onClick={() => openRawCuts()} className="text-[8px] text-indigo-400 hover:text-indigo-300 hover:underline flex items-center gap-0.5" title="Mở thư mục chứa các file raw cuts đã cắt">
-              <FolderOpen className="w-2.5 h-2.5" /> Raw Cuts
-            </button>
-          </div>
-          <div className="flex items-center gap-1.5">
-            <p onClick={() => openOutput()} className="text-[9px] text-indigo-400 hover:underline truncate flex-1 cursor-pointer" title="Click to open folder in Windows Explorer">
-              {config.output_folder || 'Default'}
-            </p>
-            <button onClick={() => openOutput()} className="text-amber-400 hover:text-amber-300 p-1 bg-gray-800/60 hover:bg-gray-800 rounded" title="Open Folder in Windows Explorer">
-              <FolderOpen className="w-3.5 h-3.5" />
-            </button>
-            <button onClick={pickFolder} className="px-2 py-1 bg-indigo-600/80 hover:bg-indigo-600 text-white rounded text-[9px] font-medium shrink-0" title="Change Output Folder">
-              Change
-            </button>
-          </div>
-        </div>
-
-        {/* ── Copyright & Zalo Support Card (Subtle Bottom Sidebar) ── */}
-        <div
-          onClick={() => setShowSupportModal(true)}
-          className="border-t border-gray-800/70 bg-[#0b0d14] hover:bg-[#131724] px-2.5 py-2 flex items-center gap-2.5 cursor-pointer transition group"
-          title="Bấm để phóng to mã QR Zalo hỗ trợ kỹ thuật"
-        >
-          <img
-            src="/zalo_qr_support.png"
-            alt="QR Zalo Hỗ Trợ"
-            className="w-9 h-9 rounded-md bg-white p-0.5 object-contain shrink-0 shadow-sm group-hover:scale-105 transition-transform"
-          />
-          <div className="min-w-0 flex-1 leading-tight">
-            <p className="text-[9.5px] font-bold text-slate-200 truncate">
-              © Nguyễn Phú Hưng
-            </p>
-            <p className="text-[8.5px] text-sky-400 font-medium truncate mt-0.5">
-              Zalo hỗ trợ: <span className="font-mono font-bold text-sky-300">0372859185</span>
-            </p>
-            <span className="inline-block mt-0.5 text-[7.5px] text-indigo-300 group-hover:text-indigo-200 underline">
-              Bấm xem mã QR ↗
-            </span>
-          </div>
-        </div>
-      </div>
-
-      {/* ── Main Panel  ── */}
-      <div className="flex-1 flex flex-col overflow-hidden">
-
-        {/* ── VIDEO QUEUE table ── */}
-        <div className="shrink-0 border-b border-gray-800/50 bg-gray-900/20">
-          <div className="px-3 py-1 border-b border-gray-800/40 text-[9px] font-bold text-gray-500 uppercase tracking-widest flex items-center justify-between gap-4">
-            <span className="flex-1">Video File</span>
-            <div className="flex items-center gap-2">
-              {totalAllCandidates > 0 && (
-                <button
-                  onClick={sendAllVideosCandidatesToEdit}
-                  disabled={sendAllVideosBusy}
-                  className="px-2 py-0.5 rounded bg-emerald-800/60 hover:bg-emerald-700 text-emerald-200 text-[8.5px] font-bold flex items-center gap-1 transition shadow-sm"
-                  title="Cắt tất cả candidates của tất cả video trong danh sách sang Tab 2"
-                >
-                  {sendAllVideosBusy ? <RefreshCw className="w-2.5 h-2.5 animate-spin" /> : <Scissors className="w-2.5 h-2.5 text-amber-300" />}
-                  Cắt hết tất cả cảnh ({totalAllCandidates})
-                </button>
-              )}
-              <span className="w-28 text-right">Status</span>
-            </div>
-          </div>
-          <div className="max-h-32 overflow-y-auto">
-            {videos.length === 0
-              ? <p className="text-[9px] text-gray-700 text-center py-3">No videos — add files from sidebar</p>
-              : videos.map(v => (
-                <div key={v.path} onClick={() => { setSelVideo(v); setSelCand(0); setSelTitle(''); setLastCutPath(''); }}
-                  className={`px-3 py-1.5 border-b border-gray-800/20 cursor-pointer flex items-center transition ${selVideo?.path === v.path ? 'bg-indigo-600/20' : 'hover:bg-gray-800/30'}`}>
-                  <span className="text-[10px] text-gray-200 flex-1 truncate">{v.name}</span>
-                  <div className="w-28 flex items-center justify-end gap-1.5">
-                    <Badge status={v.status} />
-                    <button onClick={e => reanalyzeVideo(v.path, e)} className="text-gray-500 hover:text-amber-400 p-0.5 transition" title="Phân tích lại video này">
-                      <RefreshCw className="w-2.5 h-2.5" />
-                    </button>
-                  </div>
-                </div>
-              ))}
-          </div>
-        </div>
-
-        {/* ── RESULTS ── */}
-        {selVideo ? (
-          <div className="flex-1 flex flex-col overflow-hidden">
-            {/* ── Results header ── */}
-            <div className="shrink-0 px-3 py-1.5 border-b border-gray-800/40 bg-gray-900/30 flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2 truncate">
-                <span className="text-[9px] font-bold text-gray-400 uppercase tracking-widest">RESULTS</span>
-                <span className="text-[9px] text-gray-400 truncate">{selVideo.name}</span>
-              </div>
-              <div className="flex items-center gap-2 shrink-0">
-                {/* ── Score Filter ── */}
-                <div className="flex items-center gap-1 bg-gray-950/80 border border-gray-800 rounded px-2 py-0.5 shadow-sm" title="Bộ lọc điểm: Chỉ hiển thị và chọn các cảnh có điểm viral từ mức này trở lên">
-                  <span className="text-[9px] text-amber-400 font-bold flex items-center gap-0.5">⭐ Lọc:</span>
-                  <select
-                    value={minScoreFilter}
-                    onChange={e => {
-                      const val = Number(e.target.value);
-                      setMinScoreFilter(val);
-                      localStorage.setItem('minScoreFilter', String(val));
-                      post('/config', { min_viral_score: val });
-                      setConfig(prev => ({ ...prev, min_viral_score: val }));
-                    }}
-                    className="bg-transparent text-[9px] font-bold text-amber-300 focus:outline-none cursor-pointer"
-                  >
-                    <option value={0} className="bg-gray-900 text-gray-200">Tất cả điểm</option>
-                    <option value={6} className="bg-gray-900 text-amber-300">&gt; 6/10 (Chuẩn)</option>
-                    <option value={7} className="bg-gray-900 text-amber-300">≥ 7/10 (Khá hay)</option>
-                    <option value={8} className="bg-gray-900 text-amber-300">≥ 8/10 (Rất hay)</option>
-                    <option value={9} className="bg-gray-900 text-amber-300">≥ 9/10 (Cực phẩm)</option>
-                  </select>
-                </div>
-                <button
-                  onClick={e => reanalyzeVideo(selVideo.path, e)}
-                  className="px-2 py-0.5 bg-gray-800/80 hover:bg-amber-950/50 border border-gray-700/60 hover:border-amber-600/50 rounded text-[9px] text-gray-300 hover:text-amber-300 flex items-center gap-1 transition shrink-0"
-                  title="Chạy lại phân tích cho video này"
-                >
-                  <RefreshCw className="w-2.5 h-2.5 text-amber-400" />
-                  <span>Phân tích lại</span>
-                </button>
-              </div>
-            </div>
-
-            {selVideo.candidates?.length > 0 ? (
-              <div className="flex-1 overflow-y-auto p-3 space-y-3">
-
-                {/* ── Candidate thumbnail strip ── */}
-                <div className="flex gap-2 overflow-x-auto pb-1 snap-x snap-mandatory">
-                  {selVideo.candidates.map((c, i) => {
-                    const startSec = (() => {
-                      const parts = (c.start_time || '00:00:00').split(':').map(Number);
-                      return parts.length === 3
-                        ? parts[0] * 3600 + parts[1] * 60 + parts[2]
-                        : parts.length === 2 ? parts[0] * 60 + parts[1] : 0;
-                    })();
-                    const thumbUrl = `/api/clip/thumbnail?path=${encodeURIComponent(selVideo.path)}&start=${startSec}`;
-                    const isSelected = selCand === i;
-                    const cScore = Number(c.viral_score ?? c.score ?? 7);
-                    return (
-                      <button
-                        key={i}
-                        onClick={() => { setSelCand(i); setSelTitle(''); setLastCutPath(''); }}
-                        className={`flex-none snap-start rounded-lg overflow-hidden border-2 transition focus:outline-none ${
-                          isSelected ? 'border-indigo-500 ring-1 ring-indigo-400/60' : 'border-gray-800 hover:border-gray-600'
-                        }`}
-                        title={`Clip #${c.id || i + 1} · ⭐${cScore}/10 · ${c.start_time} → ${c.end_time || '+16s'}`}
-                      >
-                        <div className="relative w-[45px] h-[80px] bg-gray-900">
-                          <img
-                            src={thumbUrl}
-                            alt={`Clip ${i + 1}`}
-                            className="w-full h-full object-cover"
-                            onError={e => { e.target.style.display = 'none'; }}
-                            loading="lazy"
-                          />
-                          {/* Gradient + label */}
-                          <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/95 via-black/75 to-transparent px-0.5 pb-0.5 pt-2">
-                            <div className="flex items-center justify-between px-0.5 mb-0.5">
-                              <p className="text-[7px] font-bold text-white leading-none">
-                                #{c.id || i + 1}
-                              </p>
-                              <span className={`text-[6.5px] font-black px-1 py-0.2 rounded leading-none ${
-                                cScore >= 8.5
-                                  ? 'bg-amber-500 text-black font-extrabold shadow-sm'
-                                  : cScore > 6
-                                  ? 'bg-indigo-600 text-white font-bold'
-                                  : 'bg-gray-700 text-gray-300'
-                              }`}>
-                                ⭐{cScore}
-                              </span>
-                            </div>
-                            <p className="text-[6px] text-gray-300 leading-none text-center truncate">
-                              {c.start_time?.slice(0, 5)}
-                            </p>
-                            {/* Badge thoi luong candidate */}
-                            <p className="text-[6px] text-indigo-300 leading-none text-center font-bold">
-                              {"⏱"}{c.clip_duration ? c.clip_duration + "s" : "16s"}
-                            </p>
-                          </div>
-                          {isSelected && (
-                            <div className="absolute inset-0 ring-inset ring-2 ring-indigo-400/70 pointer-events-none rounded-md" />
-                          )}
-                        </div>
-                      </button>
-                    );
-                  })}
-                </div>
-
-                {/* ── Clip Trimmer ── */}
-                <div className="bg-gray-900/50 border border-gray-800/40 rounded-lg p-2.5 space-y-2">
-                  <div className="flex items-center justify-between">
-                    <span className="text-[9px] font-bold text-gray-400 uppercase tracking-wider">✂ Clip Trimmer</span>
-                    {/* Hiển thị độ dài hiệu lực của clip đang chọn */}
-                    {(() => {
-                      const cand = selVideo?.candidates?.[selCand];
-                      const isStory = analysisMode === 'story' && cand?.clip_duration && cand.clip_duration !== 16;
-                      const base = isStory ? cand.clip_duration : (clipDuration || 16);
-                      const eff  = Math.max(1, base + trimEnd - trimStart);
-                      return (
-                        <span className="text-[9px] font-mono text-indigo-300">
-                          {trimStart > 0 ? `+${trimStart}s` : trimStart < 0 ? `${trimStart}s` : '0s'} / {eff}s total
-                        </span>
-                      );
-                    })()}
-                    {(trimStart !== 0 || trimEnd !== 0) && (
-                      <button onClick={() => {
-                        setTrimStart(0);
-                        setTrimEnd(0);
-                        localStorage.setItem('trimStart', '0');
-                        localStorage.setItem('trimEnd', '0');
-                      }}
-                        className="text-[8px] text-gray-600 hover:text-gray-400 transition ml-1">reset</button>
-                    )}
-                  </div>
-                  <div className="space-y-1.5">
-                    {/* Clip Length — chỉ hiển khi Short Mode và candidate không có clip_duration tự động từ AI */}
-                    {(() => {
-                      const cand = selVideo?.candidates?.[selCand];
-                      const isStoryCandidate = cand?.clip_duration && cand.clip_duration !== 16;
-                      return !isStoryCandidate ? (
-                        <div className="flex items-center gap-2">
-                          <span className="text-[8px] text-gray-600 w-16 shrink-0">Clip length</span>
-                          <input type="number" min="5" max="90" step="1" value={clipDuration}
-                            onChange={e => {
-                              const raw = e.target.value;
-                              if (raw === '') {
-                                setClipDuration('');
-                                return;
-                              }
-                              const v = Number(raw);
-                              setClipDuration(v);
-                              if (!isNaN(v) && v >= 5 && v <= 90) {
-                                localStorage.setItem('clipDuration', String(v));
-                              }
-                            }}
-                            onBlur={() => {
-                              const v = Math.max(5, Math.min(90, Number(clipDuration) || 16));
-                              setClipDuration(v);
-                              localStorage.setItem('clipDuration', String(v));
-                            }}
-                            className="w-14 h-5 bg-gray-800 border border-gray-700 rounded text-[9px] font-mono text-indigo-300 text-center px-1" />
-                          <span className="text-[8px] text-gray-600 shrink-0">s</span>
-                        </div>
-                      ) : (
-                        <div className="flex items-center gap-2">
-                          <span className="text-[8px] text-gray-600 w-16 shrink-0">Clip length</span>
-                          <span className="text-[9px] font-mono text-emerald-400">{cand.clip_duration}s (auto)</span>
-                        </div>
-                      );
-                    })()}
-                    <div className="flex items-center gap-2">
-                      <span className="text-[8px] text-gray-600 w-16 shrink-0">Start offset</span>
-                      <input type="range" min="-30" max="30" step="1" value={trimStart}
-                        onChange={e => {
-                          const v = Number(e.target.value);
-                          setTrimStart(v);
-                          localStorage.setItem('trimStart', String(v));
-                        }}
-                        className="flex-1 h-1 accent-indigo-500 cursor-pointer" />
-                      <span className="text-[8px] font-mono text-indigo-400 w-8 text-right shrink-0">
-                        {trimStart > 0 ? `+${trimStart}` : trimStart}s
-                      </span>
-                    </div>
-                    <div className="flex items-center gap-2">
-                      <span className="text-[8px] text-gray-600 w-16 shrink-0">End offset</span>
-                      <input type="range" min="-30" max="30" step="1" value={trimEnd}
-                        onChange={e => {
-                          const v = Number(e.target.value);
-                          setTrimEnd(v);
-                          localStorage.setItem('trimEnd', String(v));
-                        }}
-                        className="flex-1 h-1 accent-indigo-500 cursor-pointer" />
-                      <span className="text-[8px] font-mono text-indigo-400 w-8 text-right shrink-0">
-                        {trimEnd > 0 ? `+${trimEnd}` : trimEnd}s
-                      </span>
-                    </div>
-                  </div>
-                </div>
-
-                {/* Reason / description & Viral Score */}
-                <div className="bg-gray-900/50 border border-gray-800/50 rounded-lg p-2.5 space-y-1.5">
-                  <div className="flex items-center justify-between gap-2 flex-wrap">
-                    <div className="flex items-center gap-1.5 flex-wrap">
-                      <span className={`px-2 py-0.5 rounded text-[10px] font-black flex items-center gap-1 border ${
-                        (cand?.viral_score ?? 7) >= 8.5
-                          ? 'bg-amber-500/20 text-amber-300 border-amber-500/40'
-                          : (cand?.viral_score ?? 7) > 6
-                          ? 'bg-indigo-500/20 text-indigo-300 border-indigo-500/40'
-                          : 'bg-gray-800/50 text-gray-400 border-gray-700/40'
-                      }`}>
-                        <span>⭐ Điểm Viral:</span>
-                        <span className="text-[11px] font-extrabold">{cand?.viral_score ?? 7}/10</span>
-                      </span>
-                      {cand?.score_reason && (
-                        <span className="text-[9.5px] text-gray-300 italic">
-                          — {cand.score_reason}
-                        </span>
-                      )}
-                    </div>
-                  </div>
-                  {(cand?.reason || cand?.description) && (
-                    <p className="text-[10px] text-gray-400 leading-relaxed">{cand.reason || cand.description}</p>
-                  )}
-                </div>
-
-                {/* ???? Viral Titles — click to select & copy ???? */}
-                {titles5.length > 0 && (
-                  <div>
-                    <p className="text-[9px] text-gray-500 mb-1.5">Viral Titles — click to select &amp; copy:</p>
-                    <div className="space-y-1">
-                      {titles5.map((t, i) => (
-                        <button key={i}
-                          onClick={() => { setSelTitle(t); navigator.clipboard?.writeText(t); }}
-                          className={`w-full text-left px-2.5 py-2 rounded-lg border text-[11px] leading-snug transition
-                            ${selTitle === t
-                              ? 'border-indigo-500/70 bg-indigo-600/15 text-white'
-                              : 'border-gray-800/50 bg-gray-900/30 text-gray-400 hover:border-gray-700 hover:text-gray-200'}`}>
-                          <span className="text-gray-600 mr-1">{i + 1}.</span>{t}
-                        </button>
-                      ))}
-                    </div>
-                    {selTitle && (
-                      <p className="text-[9px] text-emerald-400 mt-1.5 flex items-center gap-1">
-                        <Copy className="w-2.5 h-2.5" /> Copied: {selTitle.slice(0, 60)}…
-                      </p>
-                    )}
-                  </div>
-                )}
-
-                {/* ── Clip Preview ── */}
-                <div className="border border-gray-800/50 rounded-xl overflow-hidden">
-                  <div className="px-2.5 py-1.5 bg-gray-900/60 border-b border-gray-800/40 flex items-center gap-2">
-                    <span className="text-[9px] font-bold text-gray-400 uppercase tracking-widest">CLIP PREVIEW</span>
-                    <span className="text-[9px] text-indigo-300 font-mono">{cand?.start_time}  (+16s)</span>
-                    <span className="text-[9px] text-emerald-400 ml-auto italic font-medium">
-                      {selVideo?.is_youtube ? '🔴 YouTube Cloud' : '⚡ GPU native'}
-                    </span>
-                    <span className="text-[8px] text-gray-600 border border-gray-800 rounded px-1 py-0.5 ml-1 cursor-help"
-                      title="Keyboard shortcuts&#10;Space → play/pause&#10;↑↓ → switch candidate&#10;E → cut clip&#10;Enter → next video">
-                      ⌨ shortcuts
-                    </span>
-                  </div>
-                  {(() => {
-                    const parts = (cand?.start_time || '00:00:00').split(':').map(Number);
-                    const startSec = parts.length === 3
-                      ? parts[0] * 3600 + parts[1] * 60 + parts[2]
-                      : parts[0] * 60 + (parts[1] || 0);
-                    const isStory = analysisMode === 'story' && cand?.clip_duration && cand.clip_duration !== 16;
-                    const baseDur = isStory ? cand.clip_duration : (Number(clipDuration) || 16);
-                    const effDur = Math.max(1, baseDur + trimEnd - trimStart);
-                    const effStartSec = Math.max(0, startSec + trimStart);
-
-                    if (selVideo?.is_youtube) {
-                      const ytMatch = (selVideo.path || '').match(/(?:v=|\/|be\/|embed\/|shorts\/)([a-zA-Z0-9_\-]{11})/);
-                      const ytId = ytMatch ? ytMatch[1] : '';
-                      return (
-                        <div className="w-full bg-black flex items-center justify-center aspect-video" style={{ maxHeight: 220 }}>
-                          {ytId ? (
-                            <iframe
-                              key={`${selVideo.path}|${selCand}|${effStartSec}|${effDur}`}
-                              src={`https://www.youtube-nocookie.com/embed/${ytId}?start=${Math.floor(effStartSec)}&end=${Math.ceil(effStartSec + effDur)}&autoplay=1&rel=0`}
-                              title="YouTube Highlight Preview"
-                              className="w-full h-full border-0"
-                              allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
-                              allowFullScreen
-                            />
-                          ) : (
-                            <p className="text-xs text-gray-500">Không tìm thấy Video ID</p>
-                          )}
-                        </div>
-                      );
-                    }
-
-                    const previewSrc = `${API}/clip/stream_preview?path=${encodeURIComponent(selVideo.path)}&start=${effStartSec}&dur=${effDur}`;
-                    return (
-                      <video
-                        key={`${selVideo.path}|${selCand}|${effStartSec}|${effDur}`}
-                        controls
-                        autoPlay
-                        preload="auto"
-                        src={previewSrc}
-                        className="w-full bg-black"
-                        style={{ maxHeight: 180 }}
-                      />
-                    );
-                  })()}
-                </div>
-
-
-                {/* ???? CUT + Send to Edit ???? */}
-                <div className="space-y-2 pt-1">
-                  <button onClick={cutClip} disabled={cutBusy}
-                    className="w-full py-2.5 rounded-xl bg-blue-700 hover:bg-blue-600 disabled:opacity-40 text-white font-bold text-sm flex items-center justify-center gap-2 transition">
-                    {cutBusy ? <RefreshCw className="w-4 h-4 animate-spin" /> : <Scissors className="w-4 h-4" />}
-                    {cutBusy ? 'Cutting…' : (() => {
-                      const cand = selVideo?.candidates?.[selCand];
-                      const isStory = analysisMode === 'story' && cand?.clip_duration && cand.clip_duration !== 16;
-                      const base = isStory ? cand.clip_duration : (Number(clipDuration) || 16);
-                      const eff = Math.max(1, base + trimEnd - trimStart);
-                      return `✂️  CUT SELECTED CLIP  (${eff}s)`;
-                    })()}
-                  </button>
-
-                  {lastCutPath && (
-                    <div className="flex items-center gap-2 px-2 py-1.5 bg-emerald-900/20 border border-emerald-800/40 rounded-lg">
-                      <CheckCircle2 className="w-3 h-3 text-emerald-400 shrink-0" />
-                      <span className="text-[9px] text-emerald-300 truncate flex-1">{lastCutPath.split(/[\\/]/).pop()}</span>
-                    </div>
-                  )}
-
-                  <button onClick={sendToEdit}
-                    disabled={!lastCutPath || !selTitle.trim()}
-                    className="w-full py-2.5 rounded-xl bg-emerald-700 hover:bg-emerald-600 disabled:opacity-40 text-white font-bold text-sm flex items-center justify-center gap-2 transition">
-                    <Send className="w-4 h-4" />
-                    Send to Edit &amp; Export
-                  </button>
-
-                  {!selTitle && lastCutPath && (
-                    <p className="text-[9px] text-amber-400 text-center">👆 Select a title above first</p>
-                  )}
-
-                  <button onClick={sendAllCandidatesToEdit}
-                    disabled={sendAllBusy || sendAllVideosBusy || !selVideo?.candidates?.length}
-                    className="w-full py-2.5 rounded-xl bg-gradient-to-r from-purple-700 to-indigo-700 hover:from-purple-600 hover:to-indigo-600 disabled:opacity-40 text-white font-bold text-xs flex items-center justify-center gap-2 shadow-lg shadow-purple-900/30 transition">
-                    {sendAllBusy ? <RefreshCw className="w-4 h-4 animate-spin" /> : <Zap className="w-4 h-4 text-amber-300" />}
-                    {sendAllBusy ? 'Đang cắt & chuyển cảnh video này…' : `⚡ CHUYỂN TẤT CẢ CẢNH VIDEO NÀY VÀO TAB 2 (${selVideo?.candidates?.length || 0})`}
-                  </button>
-
-                  <button onClick={sendAllVideosCandidatesToEdit}
-                    disabled={sendAllVideosBusy || sendAllBusy || totalAllCandidates === 0}
-                    className="w-full py-2.5 rounded-xl bg-gradient-to-r from-emerald-600 via-teal-600 to-indigo-600 hover:from-emerald-500 hover:to-teal-500 disabled:opacity-40 text-white font-bold text-xs flex items-center justify-center gap-2 shadow-lg shadow-emerald-950/40 transition"
-                    title="Cắt toàn bộ candidate của tất cả các video có trong danh sách">
-                    {sendAllVideosBusy ? <RefreshCw className="w-4 h-4 animate-spin" /> : <Scissors className="w-4 h-4 text-emerald-300" />}
-                    {sendAllVideosBusy ? 'Đang cắt toàn bộ các video trong DS…' : `🎬 CẮT HẾT TẤT CẢ CANDIDATE CỦA CÁC VIDEO (${totalAllCandidates})`}
-                  </button>
-                </div>
-
-              </div>
-            ) : (
-              <div className="flex-1 flex flex-col items-center justify-center gap-3 text-center p-6">
-                {selVideo.status === 'uploading' || selVideo.status === 'analyzing'
-                  ? <><Sparkles className="w-10 h-10 text-indigo-500 animate-pulse" /><p className="text-indigo-300 text-sm">{selVideo.status === 'uploading' ? 'Uploading to Gemini…' : 'AI analyzing…'}</p></>
-                  : selVideo.status === 'error'
-                  ? <><AlertCircle className="w-10 h-10 text-red-500" /><p className="text-red-400 text-xs">{selVideo.error || 'Failed'}</p><button onClick={retryErrors} className="px-3 py-1.5 bg-red-700/60 hover:bg-red-600 rounded-lg text-white text-xs flex items-center gap-1"><RefreshCw className="w-3 h-3" />Retry</button></>
-                  : <><Film className="w-10 h-10 text-gray-800" /><p className="text-gray-600 text-xs">Click ANALYZE ALL to find highlights</p></>}
-              </div>
-            )}
-          </div>
-        ) : (
-          <div className="flex-1 flex items-center justify-center text-center">
-            <div><Film className="w-14 h-14 mx-auto mb-3 text-gray-800" /><p className="text-gray-600 text-sm">Select a video from the queue</p></div>
-          </div>
-        )}
-      </div>
-
-      {/* ???? Right: Activity Log ?????????????????????????????????????????????????????????????????????????????????????? */}
-      <div className={`shrink-0 border-l border-gray-800/70 bg-[#0a0b12] flex flex-col transition-all ${showLog ? 'w-72' : 'w-0 overflow-hidden'}`}>
-        <div className="px-3 py-2 border-b border-gray-800/40 flex items-center justify-between shrink-0">
-          <span className="text-[9px] font-bold text-gray-500 uppercase tracking-widest flex items-center gap-2">
-            <Terminal className="w-2.5 h-2.5" />Activity Log
-            {errLogs > 0 && <span className="text-red-400 text-[8px]">{errLogs} ERR</span>}
-          </span>
-          <button onClick={() => setLogs([])} className="text-[9px] text-gray-700 hover:text-gray-400">Clear</button>
-        </div>
-        <div className="flex-1 overflow-y-auto px-2 py-1.5 font-mono text-[9px] space-y-px">
-          {logs.length === 0 ? <span className="text-gray-800">Waiting…</span>
-            : logs.map((l, i) => (
-              <div key={i} className={{
-                error: 'text-red-400 bg-red-950/20 border-l border-red-700 pl-1',
-                warn:  'text-amber-400',
-                ok:    'text-emerald-400',
-                dim:   'text-gray-700',
-                info:  'text-gray-500',
-              }[l.level] || 'text-gray-600'}>
-                <span className="text-gray-800">[{l.timestamp}] </span>{l.text}
-              </div>
-            ))}
-        </div>
-      </div>
-    </div>
-  );
-
-  // ── TAB ──
-  // 2: Edit & Export ????????????????????????????????????????????????????????????????????????????????????????????????????
+  // ── TAB 2: Edit & Export (AnalyzeTab extracted to features/analyze/AnalyzeTab.jsx) ──
   const EditTab = () => {
     const st = editState;
 
-    // ── 3. Right Column: Property Inspector / Edit Settings ──
-    const renderInspectorSidebar = () => (
-      <div className="w-80 shrink-0 border-l border-[#23283a] bg-[#10121a] flex flex-col">
-        <div className="px-3 py-2 border-b border-[#23283a] bg-[#0e1017] shrink-0">
-          <span className="text-[10px] font-bold text-slate-300 uppercase tracking-wider">Property Inspector</span>
-        </div>
-        <div className="flex-1 overflow-y-auto p-2.5 space-y-2">
-          {selEditIdx < 0 ? <p className="text-[10px] text-slate-500 text-center py-6">← Chọn clip từ Hàng đợi bên trái để chỉnh sửa</p> : <>
-
-              {/* F2: Edit Style Presets */}
-              <div className="mb-2 p-2 rounded-lg bg-gray-900/60 border border-gray-800/50">
-                <div className="flex items-center gap-1 mb-1.5">
-                  <span className="text-[8px] font-bold text-indigo-400 uppercase tracking-widest flex-1">🎨 Style Presets</span>
-                  <span className="text-[7px] text-gray-600 italic">Ctrl+Z = undo</span>
-                </div>
-                <div className="flex gap-1 mb-1.5">
-                  <input value={editPresetName} onChange={e => setEditPresetName(e.target.value)}
-                    onKeyDown={e => e.key === 'Enter' && saveEditPreset()}
-                    placeholder="Tên preset…"
-                    className="flex-1 bg-gray-800 border border-gray-700/50 rounded px-1.5 py-0.5 text-[8px] text-white placeholder-gray-600 outline-none focus:border-indigo-500/60" />
-                  <button onClick={saveEditPreset}
-                    className="px-2 py-0.5 bg-indigo-700 hover:bg-indigo-600 rounded text-[8px] text-white font-bold transition"
-                    title="Lưu settings hiện tại thành preset">
-                    Lưu
-                  </button>
-                </div>
-                {editPresets.length === 0 ? (
-                  <p className="text-[7px] text-gray-700 text-center py-1">Chưa có preset nào</p>
-                ) : (
-                  <div className="flex flex-col gap-0.5 max-h-24 overflow-y-auto">
-                    {editPresets.map(name => (
-                      <div key={name} className="flex items-center gap-1 group">
-                        <button onClick={() => loadEditPreset(name)}
-                          className="flex-1 text-left px-1.5 py-0.5 rounded text-[8px] text-gray-300 bg-gray-800/60 hover:bg-indigo-900/50 hover:text-indigo-200 transition truncate"
-                          title={`Load: ${name}`}>
-                          📋 {name}
-                        </button>
-                        <button onClick={() => delEditPreset(name)}
-                          className="opacity-0 group-hover:opacity-100 w-4 h-4 flex items-center justify-center rounded-full bg-red-900/60 hover:bg-red-600 text-red-400 hover:text-white text-[8px] font-bold transition"
-                          title="Xóa preset">×</button>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
-
-              {/* Sync controls — apply current state to all or just current */}
-              <div className="flex gap-1 mb-2">
-                <span className="flex-1 text-[8px] text-gray-600 self-center">Editing: #{selEditIdx + 1}</span>
-                <button onClick={syncAllState}
-                  className="px-2 py-1 bg-violet-900/50 hover:bg-violet-700/60 border border-violet-700/40 rounded text-[8px] text-violet-300 transition"
-                  title={selEditIdxs.size > 1 ? `Sync settings to ${selEditIdxs.size} selected clips only` : 'Copy current clip settings to ALL clips in queue'}>
-                  ↻ {selEditIdxs.size > 1 ? `Sync to ${selEditIdxs.size} clips` : 'Sync to All'}
-                </button>
-              </div>
-
-              <Section id="section-title" title="Title & Typography" icon={<Type className="w-3 h-3 text-amber-400" />} active={selectedLayer?.type === 'title'} defaultOpen>
-                <div>
-                  <div className="flex items-center justify-between mb-1">
-                    <label className="text-[9px] text-gray-500">Title</label>
-                    <button
-                      onClick={() => regenTitle(selEditIdx)}
-                      disabled={regenningIdx === selEditIdx || selEditIdx < 0}
-                      className="text-[8px] text-amber-300 hover:text-amber-200 flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-950/60 hover:bg-amber-900/70 border border-amber-800/60 transition disabled:opacity-40 font-medium"
-                      title="Tạo lại tiêu đề bằng Gemini AI (Xoay key & Tự động Retry)"
-                    >
-                      {regenningIdx === selEditIdx ? (
-                        <>
-                          <RefreshCw className="w-2.5 h-2.5 animate-spin" /> Đang tạo…
-                        </>
-                      ) : (
-                        <>
-                          <Sparkles className="w-2.5 h-2.5 text-amber-400" /> Tạo lại AI Title
-                        </>
-                      )}
-                    </button>
-                  </div>
-                  <textarea value={currentEditItem?.title || ''}
-                    onChange={e => updateClipTitle(selEditIdx, e.target.value)}
-                    onBlur={e => updateClipTitle(selEditIdx, e.target.value, true)}
-                    rows={2} className="w-full bg-gray-900 border border-gray-800 rounded-lg p-1.5 text-[10px] text-white outline-none focus:border-indigo-500 resize-none" />
-                  
-                  {currentEditItem?.title_error && (
-                    <div className="mt-1 p-1.5 bg-red-950/60 border border-red-800/60 rounded flex items-center justify-between gap-2">
-                      <span className="text-[8px] text-red-300 truncate" title={currentEditItem.title_error_msg}>
-                        ⚠️ AI tạo tiêu đề thất bại: {currentEditItem.title_error_msg || 'Quota / Lỗi API'}
-                      </span>
-                      <button
-                        onClick={() => regenTitle(selEditIdx)}
-                        disabled={regenningIdx === selEditIdx}
-                        className="px-2 py-0.5 bg-red-800 hover:bg-red-700 text-white rounded text-[8px] font-bold shrink-0 flex items-center gap-1 transition"
-                      >
-                        {regenningIdx === selEditIdx ? <RefreshCw className="w-2.5 h-2.5 animate-spin" /> : '🔄 Thử lại ngay'}
-                      </button>
-                    </div>
-                  )}
-
-                  {/* Suggested Titles Quick Pills */}
-                  {currentEditItem?.suggested_titles?.length > 0 && (
-                    <div className="mt-2 space-y-1">
-                      <span className="text-[9px] text-slate-400 font-medium block">Gợi ý AI (Bấm đổi ngay):</span>
-                      <div className="flex flex-col gap-1 max-h-28 overflow-y-auto pr-0.5">
-                        {currentEditItem.suggested_titles.map((t, i) => (
-                          <button
-                            key={i}
-                            type="button"
-                            onClick={() => updateClipTitle(selEditIdx, t, true)}
-                            className={`w-full text-left px-2 py-1 rounded text-[9px] transition truncate ${
-                              currentEditItem.title === t
-                                ? 'bg-indigo-600/30 border border-indigo-500/50 text-indigo-200 font-semibold'
-                                : 'bg-[#151822] hover:bg-[#1c202e] border border-[#23283a] text-slate-300 hover:text-white'
-                            }`}
-                            title={t}
-                          >
-                            <span className="text-amber-400 font-bold mr-1">#{i + 1}</span>{t}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-                </div>
-                <div className="grid grid-cols-2 gap-1.5">
-                  <div>
-                  <label className="text-[9px] text-gray-500 block mb-0.5">Font</label>
-                  <FontPicker value={st.font_name} onChange={v => patchEdit({ font_name: v })} />
-                </div>
-                  <Slider label="Size" value={st.font_size} min={18} max={100} onChange={v => patchEdit({ font_size: v })} unit="px" />
-                </div>
-                <div className="flex gap-2">
-                  <Toggle label="Bold" value={st.font_bold} onChange={v => patchEdit({ font_bold: v })} />
-                  <Toggle label="Italic" value={st.font_italic} onChange={v => patchEdit({ font_italic: v })} />
-                  <Toggle label="AA" value={st.title_uppercase || false} onChange={v => patchEdit({ title_uppercase: v })} />
-                </div>
-                <div className="flex gap-1">
-                  {[['left', <AlignLeft className="w-3 h-3" />], ['center', <AlignCenter className="w-3 h-3" />], ['right', <AlignRight className="w-3 h-3" />]].map(([v, ico]) => (
-                    <button key={v} onClick={() => patchEdit({ text_align: v })}
-                      className={`flex-1 py-1 rounded flex items-center justify-center transition text-xs ${st.text_align === v ? 'bg-indigo-600 text-white' : 'bg-gray-800 text-gray-500'}`}>{ico}</button>
-                  ))}
-                </div>
-                <ColorPicker label="Text Color" value={st.text_color_hex} onChange={v => patchEdit({ text_color_hex: v, text_color: 'custom' })} presets={['#ffffff', '#ffff00', '#ff4444']} />
-                <ColorPicker label="Box BG" value={st.box_bg_color_hex} onChange={v => patchEdit({ box_bg_color_hex: v, box_bg_color: 'custom' })} presets={['#222222', '#000000', '#1a1a2e', '#7c3aed', '#dc2626', '#FFFFFF']} />
-                <Slider label="Box Opacity" value={st.box_opacity} min={0} max={100} onChange={v => patchEdit({ box_opacity: v })} unit="%" />
-
-                {/* Box mode: CapCut (Hút chân không li??n khối) vs Badges (Từng thanh) vs Frame (Hộp vuông) */}
-                {st.box_opacity > 0 && (
-                  <div>
-                    <p className="text-[8px] text-gray-500 mb-1">Kiểu hộp nền</p>
-                    <div className="grid grid-cols-3 gap-1">
-                      {[
-                        ['capcut', '✨ CapCut'],
-                        ['badges', '🏷️ Từng thanh'],
-                        ['frame', '⬜ Khung hộp'],
-                      ].map(([v, lbl]) => (
-                        <button key={v} onClick={() => patchEdit({ box_mode: v })}
-                          className={`py-1 rounded text-[8px] font-medium transition text-center ${
-                            (st.box_mode || 'capcut') === v
-                              ? 'bg-indigo-600 text-white shadow'
-                              : 'bg-gray-800 text-gray-400 hover:text-gray-200'
-                          }`}>{lbl}</button>
-                      ))}
-                    </div>
-                    {((st.box_mode || 'capcut') === 'capcut' || st.box_mode === 'badges') && (
-                      <Slider label="Bo góc" value={st.box_radius ?? 40} min={0} max={80} onChange={v => patchEdit({ box_radius: v })} unit="px" />
-                    )}
-                  </div>
-                )}
-
-                {/* Text Stroke Toggle & Controls */}
-                <div className="flex items-center justify-between py-1 border-t border-gray-800/50 mt-1">
-                  <span className="text-[9px] text-gray-300 font-semibold">Viền chữ (Text Stroke)</span>
-                  <Toggle label="" value={st.stroke_enabled !== false && (st.stroke_width ?? 0) > 0} 
-                          onChange={v => patchEdit({ stroke_enabled: v, stroke_width: v ? (st.stroke_width > 0 ? st.stroke_width : 2) : 0 })} />
-                </div>
-                {(st.stroke_enabled !== false && (st.stroke_width ?? 0) > 0) && (
-                  <>
-                    <Slider label="Stroke Size" value={st.stroke_width || 2} min={1} max={10} onChange={v => patchEdit({ stroke_width: v, stroke_enabled: true })} unit="px" />
-                    <ColorPicker label="Stroke Color" value={st.stroke_color_hex || '#000000'} onChange={v => patchEdit({ stroke_color_hex: v })} presets={['#000000', '#ffffff', '#ff0000', '#00ff00']} />
-                  </>
-                )}
-
-                <Slider label="Letter Spacing" value={st.letter_spacing ?? 0} min={-5} max={20} step={1} onChange={v => patchEdit({ letter_spacing: v })} unit="px" />
-                <Slider label="Line Height" value={st.line_height ?? 1.2} min={0.8} max={2.5} step={0.05} onChange={v => patchEdit({ line_height: v })} />
-                <Slider label="Title Y" value={st.text_y} min={0} max={1800} onChange={v => patchEdit({ text_y: v })} unit="px" />
-                <Slider label="Wrap %" value={st.title_wrap_pct} min={0.3} max={1.0} step={0.05} onChange={v => patchEdit({ title_wrap_pct: v })} />
-              </Section>
-
-              {/* ── Freeform CapCut Custom Text & Emoji Layers ── */}
-              <Section id="section-custom-text" title="Chữ & Icon Tự Do (CapCut Text)" icon={<Type className="w-3 h-3 text-cyan-400" />} active={selectedLayer?.type === 'custom_text'} defaultOpen>
-                <CustomTextInspector
-                  customTexts={st.custom_texts || []}
-                  selCustomTextIdx={selCustomTextIdx}
-                  setSelCustomTextIdx={setSelCustomTextIdx}
-                  onSelectLayer={selectAndFocusLayer}
-                  onUpdateCustomTexts={updateCustomTexts}
-                  onSyncCustomTextsToAll={() => {
-                    const srcCustom = JSON.parse(JSON.stringify(st.custom_texts || []));
-                    setEditQueue(prev => prev.map((item, i) => {
-                      if (i === selEditIdx) return item;
-                      if (selEditIdxs.size > 1 && !selEditIdxs.has(i)) return item;
-                      const cloned = JSON.parse(JSON.stringify(srcCustom));
-                      post('/edit_queue/update', { index: i, patch: { custom_texts: cloned } });
-                      return { ...item, state: { ...(item.state || {}), custom_texts: cloned } };
-                    }));
-                  }}
-                  onEnableFbMockup={(val) => setFbMockupEnabled(val)}
-                  currentTime={currentTime}
-                  clipDuration={duration || 16}
-                  FontPicker={FontPicker}
-                  Slider={Slider}
-                  Toggle={Toggle}
-                  ColorPicker={ColorPicker}
-                />
-              </Section>
-
-              {/* ── Custom Audio & Voiceover Section ── */}
-              <Section title="Âm thanh & Lồng tiếng" icon={<Volume2 className="w-3 h-3 text-emerald-400" />} defaultOpen>
-                <input
-                  type="file"
-                  ref={audioFileInputRef}
-                  onChange={handleAudioUpload}
-                  accept="audio/*,video/*"
-                  className="hidden"
-                />
-
-                {!st.custom_audio_path ? (
-                  <div className="text-center py-2.5 border border-dashed border-gray-800 rounded-lg bg-gray-900/30 hover:border-emerald-700/60 hover:bg-emerald-950/20 transition">
-                    <Music className="w-4 h-4 mx-auto mb-1 text-emerald-400/60" />
-                    <p className="text-[8px] text-gray-400 mb-1.5">Chưa có audio ngoài (Dùng tiếng gốc)</p>
-                    <button
-                      onClick={() => audioFileInputRef.current?.click()}
-                      className="px-2.5 py-1 bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white rounded text-[8px] font-bold inline-flex items-center gap-1 shadow transition">
-                      <Plus className="w-2.5 h-2.5" /> + Thêm Audio / Video 1
-                    </button>
-                  </div>
-                ) : (
-                  <div className="space-y-1.5 bg-gray-900/60 border border-emerald-800/40 rounded-lg p-2">
-                    {/* Audio Header: Name & Remove */}
-                    <div className="flex items-center justify-between gap-1">
-                      <div className="flex items-center gap-1.5 min-w-0">
-                        <div className="w-5 h-5 rounded bg-emerald-950/80 border border-emerald-600/50 flex items-center justify-center shrink-0">
-                          <Volume2 className="w-2.5 h-2.5 text-emerald-300" />
-                        </div>
-                        <div className="min-w-0">
-                          <p className="text-[8px] font-bold text-emerald-200 truncate">{st.custom_audio_name || 'custom_audio.m4a'}</p>
-                          <p className="text-[7px] text-emerald-500 font-mono">{st.custom_audio_dur}s</p>
-                        </div>
-                      </div>
-                      <div className="flex items-center gap-1 shrink-0">
-                        <button
-                          onClick={() => audioFileInputRef.current?.click()}
-                          className="px-1.5 py-0.5 rounded text-[7px] font-medium bg-gray-800 hover:bg-gray-700 text-gray-300 transition"
-                          title="Đổi audio khác">
-                          Đổi
-                        </button>
-                        <button
-                          onClick={() => patchEdit({ custom_audio_path: '', custom_audio_name: '', custom_audio_url: '', custom_audio_dur: 0, orig_volume: 100 })}
-                          className="p-1 rounded text-red-400 hover:bg-red-950/50 hover:text-red-300 transition"
-                          title="Gỡ bỏ audio ngoài">
-                          <Trash2 className="w-2.5 h-2.5" />
-                        </button>
-                      </div>
-                    </div>
-
-                    {/* Direct timeline trimming info */}
-                    <div className="p-2 rounded-lg bg-emerald-950/40 border border-emerald-800/50 text-[8px] space-y-1">
-                      <div className="flex items-center justify-between text-emerald-300 font-semibold">
-                        <span className="flex items-center gap-1">✂️ Kéo cắt trên Timeline</span>
-                        <span className="text-[7px] font-mono bg-emerald-900/60 text-emerald-200 px-1 py-0.5 rounded">Tự động bù màn đen</span>
-                      </div>
-                      <p className="text-gray-400 text-[7.5px] leading-relaxed">
-                        Kéo tay nắm 2 đầu Audio/Video trên thanh Timeline bên dưới để thu gọn đầu/đuôi. Audio dài hơn video sẽ tự động giữ màn đen khi render.
-                      </p>
-                      <div className="flex items-center justify-between text-[7px] text-gray-400 font-mono pt-1 border-t border-emerald-900/40">
-                        <span>Cắt đầu: {(st.custom_audio_trim_start || 0).toFixed(1)}s</span>
-                        <span>Độ dài: {(st.custom_audio_trim_dur > 0 ? st.custom_audio_trim_dur : st.custom_audio_dur || 0).toFixed(1)}s</span>
-                        {((st.custom_audio_trim_start || 0) > 0 || (st.custom_audio_trim_dur > 0 && st.custom_audio_trim_dur < (st.custom_audio_dur || 0)) || (st.custom_audio_offset || 0) !== 0) && (
-                          <button
-                            onClick={() => patchEdit({ custom_audio_trim_start: 0, custom_audio_trim_dur: st.custom_audio_dur, custom_audio_offset: 0 })}
-                            className="text-amber-400 hover:text-amber-300 underline text-[7px]">
-                            ↺ Đặt lại
-                          </button>
-                        )}
-                      </div>
-                    </div>
-
-                    {/* Sliders */}
-                    <div className="space-y-1 pt-1 border-t border-gray-800/60">
-                      <Slider
-                        label="Tiếng video gốc"
-                        value={st.orig_volume ?? 0}
-                        min={0}
-                        max={100}
-                        onChange={v => patchEdit({ orig_volume: v })}
-                        unit="%"
-                      />
-                      <Slider
-                        label="Tiếng lồng ngoài"
-                        value={st.custom_volume ?? 100}
-                        min={0}
-                        max={200}
-                        onChange={v => patchEdit({ custom_volume: v })}
-                        unit="%"
-                      />
-                      <Slider
-                        label="Độ lệch bắt đầu (Offset)"
-                        value={st.custom_audio_offset ?? 0}
-                        min={-30}
-                        max={30}
-                        step={0.1}
-                        onChange={v => patchEdit({ custom_audio_offset: v })}
-                        unit="s"
-                      />
-                    </div>
-                  </div>
-                )}
-              </Section>
-
-              {/* ── Multitrack Overlays  ── */}
-              <Section id="section-multitrack" title="Lớp phủ Đa tầng (Multitrack)" icon={<Layers className="w-3 h-3 text-pink-400" />} active={selectedLayer?.type === 'overlay'} defaultOpen>
-                <div className="flex items-center justify-between gap-1 mb-2">
-                  <span className="text-[9px] text-gray-400">Ảnh / Video Overlays</span>
-                  <input
-                    type="file"
-                    ref={overlayFileInputRef}
-                    onChange={handleOverlayUpload}
-                    accept="image/*,video/*"
-                    className="hidden"
-                  />
-                  <button
-                    onClick={() => overlayFileInputRef.current?.click()}
-                    className="px-2 py-1 bg-gradient-to-r from-pink-600 to-rose-600 hover:from-pink-500 hover:to-rose-500 text-white rounded text-[8px] font-bold flex items-center gap-1 shadow transition">
-                    <Plus className="w-2.5 h-2.5" /> Thêm Layer
-                  </button>
-                </div>
-
-                {/* Drag-and-drop zone: accepts files from desktop AND image URLs dragged from browser */}
-                <div
-                  onDragOver={(e) => { e.preventDefault(); e.stopPropagation(); e.currentTarget.classList.add('ring-2','ring-pink-500'); }}
-                  onDragLeave={(e) => { e.currentTarget.classList.remove('ring-2','ring-pink-500'); }}
-                  onDrop={async (e) => {
-                    e.preventDefault(); e.stopPropagation();
-                    e.currentTarget.classList.remove('ring-2','ring-pink-500');
-                    if (selEditIdx < 0) return;
-
-  // ── Case ──
-  // 1: Files dragged from OS file explorer or local disk
-                    const files = Array.from(e.dataTransfer.files || []).filter(f => f.type.startsWith('image/') || f.type.startsWith('video/'));
-                    if (files.length > 0) {
-                      for (const file of files) {
-                        const formData = new FormData();
-                        formData.append('file', file);
-                        try {
-                          const res = await fetch(`${API}/overlay/upload`, { method: 'POST', body: formData });
-                          if (!res.ok) throw new Error('Upload failed');
-                          const data = await res.json();
-                          const newOvl = { id: data.id, name: data.name, path: data.path, url: data.url, type: data.type,
-                            x: Math.max(0, 540 - Math.round(Math.min(400, data.w||300)/2)),
-                            y: Math.max(0, 960 - Math.round(Math.min(400, data.h||300)/2)),
-                            w: Math.min(600, data.w||300), h: Math.min(600, data.h||300),
-                            opacity: 100, rotation: 0, start_time: 0, end_time: 0,
-                            remove_bg: false, remove_bg_path: '', remove_bg_url: '', enabled: true };
-                          const cur = editState?.overlays || [];
-                          patchEdit({ overlays: [...cur, newOvl] });
-                          setSelOverlayIdx(cur.length);
-                        } catch(err) { alert('Lỗi upload: ' + err.message); }
-                      }
-                      return;
-                    }
-
-  // ── Case ──
-  // 2: Image URL dragged from browser (Google Images, etc.)
-                    const imgUrl = e.dataTransfer.getData('text/uri-list') || e.dataTransfer.getData('text/plain');
-                    if (imgUrl && (imgUrl.startsWith('http') || imgUrl.startsWith('blob:'))) {
-                      try {
-  // ── Fetch ──
-                        const uploadRes = await fetch(`${API}/overlay/upload_url`, {
-                          method: 'POST',
-                          headers: { 'Content-Type': 'application/json' },
-                          body: JSON.stringify({ url: imgUrl }),
-                        });
-                        if (!uploadRes.ok) throw new Error('Fetch URL failed');
-                        const data = await uploadRes.json();
-                        const newOvl = { id: data.id, name: data.name, path: data.path, url: data.url, type: data.type,
-                          x: Math.max(0, 540 - Math.round(Math.min(400, data.w||300)/2)),
-                          y: Math.max(0, 960 - Math.round(Math.min(400, data.h||300)/2)),
-                          w: Math.min(600, data.w||300), h: Math.min(600, data.h||300),
-                          opacity: 100, rotation: 0, start_time: 0, end_time: 0,
-                          remove_bg: false, remove_bg_path: '', remove_bg_url: '', enabled: true };
-                        const cur = editState?.overlays || [];
-                        patchEdit({ overlays: [...cur, newOvl] });
-                        setSelOverlayIdx(cur.length);
-                      } catch(err) { alert('Lỗi tải ảnh từ URL: ' + err.message); }
-                    }
-                  }}
-                  className="rounded-lg transition-all duration-150">
-
-                {/* ── Overlay List ── */}
-                {(!editState?.overlays || editState.overlays.length === 0) ? (
-                  <div className="text-center py-3 border border-dashed border-gray-800 rounded-lg bg-gray-900/30 hover:border-pink-700/60 hover:bg-pink-950/20 transition">
-                    <Layers className="w-5 h-5 mx-auto mb-1 text-gray-600 opacity-60" />
-                    <p className="text-[8px] text-gray-500">Chưa có lớp phủ nào</p>
-                    <p className="text-[7px] text-gray-600">Kéo thả ảnh vào đây hoặc bấm "+ Thêm Layer"</p>
-                  </div>
-                ) : (
-                  <div className="space-y-1.5">
-                    {editState.overlays.map((ovl, idx) => {
-                      const isSel = selOverlayIdx === idx;
-                      const isImg = ovl.type !== 'video';
-                      return (
-                        <div
-                          key={ovl.id || idx}
-                          onClick={() => { setSelOverlayIdx(idx); setSelBlurBoxIdx(-1); }}
-                          className={`p-1.5 rounded-lg border transition cursor-pointer ${
-                            isSel
-                              ? 'bg-pink-950/40 border-pink-500/80 ring-1 ring-pink-500/50 shadow-md'
-                              : 'bg-gray-900/60 border-gray-800/60 hover:bg-gray-800/40'
-                          }`}>
-                          <div className="flex items-center gap-1.5">
-                            {/* ── Thumbnail ── */}
-                            <div className="w-7 h-7 rounded bg-black/80 border border-gray-700/50 flex items-center justify-center overflow-hidden shrink-0">
-                              {isImg ? (
-                                <img
-                                  src={toAssetUrl(ovl.remove_bg && ovl.remove_bg_url ? ovl.remove_bg_url : ovl.url)}
-                                  alt=""
-                                  className="w-full h-full object-contain"
-                                />
-                              ) : (
-                                <Film className="w-3.5 h-3.5 text-pink-400" />
-                              )}
-                            </div>
-
-                            {/* Name & Badge */}
-                            <div className="flex-1 min-w-0">
-                              <div className="flex items-center gap-1">
-                                <span className="text-[9px] font-bold text-gray-200 truncate">{ovl.name || `Layer #${idx + 1}`}</span>
-                                {ovl.remove_bg && (
-                                  <span className="text-[6px] font-bold text-emerald-400 bg-emerald-950/80 border border-emerald-500/40 px-1 py-0.2 rounded">
-                                    NO-BG
-                                  </span>
-                                )}
-                              </div>
-                              <p className="text-[7px] text-gray-500">{isImg ? 'Ảnh (Image)' : 'Video'} • {ovl.w}×{ovl.h}px • {ovl.opacity ?? 100}%</p>
-                            </div>
-
-                            {/* ── Actions ── */}
-                            <div className="flex items-center gap-1 shrink-0">
-                              <button
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  const updated = editState.overlays.map((o, i) => i === idx ? { ...o, enabled: !(o.enabled ?? true) } : o);
-                                  patchEdit({ overlays: updated });
-                                }}
-                                className={`p-1 rounded text-[8px] transition ${ovl.enabled !== false ? 'text-cyan-400 hover:bg-cyan-950/50' : 'text-gray-600 hover:bg-gray-800'}`}
-                                title={ovl.enabled !== false ? 'Ẩn layer' : 'Hiện layer'}>
-                                <Eye className="w-2.5 h-2.5" />
-                              </button>
-                              <button
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  const updated = editState.overlays.filter((_, i) => i !== idx);
-                                  patchEdit({ overlays: updated });
-                                  if (selOverlayIdx === idx) setSelOverlayIdx(-1);
-                                }}
-                                className="p-1 rounded text-red-400 hover:bg-red-950/50 hover:text-red-300 transition"
-                                title="Xóa layer">
-                                <Trash2 className="w-2.5 h-2.5" />
-                              </button>
-                            </div>
-                          </div>
-
-                          {/* ── Expanded Controls when Selected ── */}
-                          {isSel && (
-                            <div className="mt-2 pt-2 border-t border-gray-800/80 space-y-2" onClick={e => e.stopPropagation()}>
-                              {/* ── BiRefNet Auto BG Removal Button ── */}
-                              <div className="bg-gradient-to-r from-violet-950/50 to-pink-950/50 p-2 rounded-lg border border-pink-500/30">
-                                <div className="flex items-center justify-between mb-1.5">
-                                  <span className="text-[8px] font-bold text-pink-300 flex items-center gap-1">
-                                    <Scissors className="w-2.5 h-2.5 text-pink-400" /> Tách N??n AI (BiRefNet SOTA)
-                                  </span>
-                                  {ovl.remove_bg && (
-                                    <span className="text-[6px] text-emerald-400 font-bold bg-emerald-950 px-1 py-0.5 rounded border border-emerald-500/30">
-                                      ✓ ??Ã T??CH NỀN
-                                    </span>
-                                  )}
-                                </div>
-
-                                <div className="flex gap-1">
-                                  <button
-                                    disabled={isRemovingBg}
-                                    onClick={() => handleRemoveBg(idx)}
-                                    className={`flex-1 py-1 rounded text-[8px] font-bold flex items-center justify-center gap-1 transition ${
-                                      isRemovingBg
-                                        ? 'bg-gray-800 text-gray-500 cursor-not-allowed'
-                                        : 'bg-gradient-to-r from-violet-600 to-pink-600 hover:from-violet-500 hover:to-pink-500 text-white shadow-md'
-                                    }`}>
-                                    {isRemovingBg ? (
-                                      <><RefreshCw className="w-2.5 h-2.5 animate-spin" /> Đang tách nền GPU...</>
-                                    ) : (
-                                      <><Sparkles className="w-2.5 h-2.5 text-amber-300" /> {ovl.remove_bg ? 'Tách lại nền' : 'Tách nền tự động'}</>
-                                    )}
-                                  </button>
-
-                                  {ovl.remove_bg && (
-                                    <button
-                                      onClick={() => {
-                                        const updated = editState.overlays.map((o, i) => i === idx ? { ...o, remove_bg: !o.remove_bg } : o);
-                                        patchEdit({ overlays: updated });
-                                      }}
-                                      className="px-2 py-1 bg-gray-800 hover:bg-gray-700 text-gray-300 rounded text-[8px] transition font-medium">
-                                      {ovl.remove_bg ? 'Dùng ảnh gốc' : 'Dùng cutout'}
-                                    </button>
-                                  )}
-                                </div>
-                              </div>
-
-                              {/* Sliders: Opacity, Scale, Rotate */}
-                              <Slider
-                                label="Độ mờ (Opacity)"
-                                value={ovl.opacity ?? 100}
-                                min={10}
-                                max={100}
-                                onChange={v => {
-                                  const updated = editState.overlays.map((o, i) => i === idx ? { ...o, opacity: v } : o);
-                                  patchEdit({ overlays: updated });
-                                }}
-                                unit="%"
-                              />
-
-                              <div className="grid grid-cols-2 gap-1.5">
-                                <Slider
-                                  label="Width"
-                                  value={ovl.w}
-                                  min={30}
-                                  max={1080}
-                                  onChange={v => {
-                                    const updated = editState.overlays.map((o, i) => i === idx ? { ...o, w: v } : o);
-                                    patchEdit({ overlays: updated });
-                                  }}
-                                  unit="px"
-                                />
-                                <Slider
-                                  label="Height"
-                                  value={ovl.h}
-                                  min={30}
-                                  max={1920}
-                                  onChange={v => {
-                                    const updated = editState.overlays.map((o, i) => i === idx ? { ...o, h: v } : o);
-                                    patchEdit({ overlays: updated });
-                                  }}
-                                  unit="px"
-                                />
-                              </div>
-
-                              <Slider
-                                label="Xoay (Rotation)"
-                                value={ovl.rotation ?? 0}
-                                min={-180}
-                                max={180}
-                                onChange={v => {
-                                  const updated = editState.overlays.map((o, i) => i === idx ? { ...o, rotation: v } : o);
-                                  patchEdit({ overlays: updated });
-                                }}
-                                unit="°"
-                              />
-
-                              {/* ???? Timeline Track (Start / End Time & Quick Presets) ???? */}
-                              <div className="p-2 rounded-lg bg-gray-950/80 border border-gray-800/80 space-y-2">
-                                <div className="flex items-center justify-between">
-                                  <span className="text-[8px] font-bold text-gray-300 flex items-center gap-1">
-                                    <span className="text-pink-400">⏱️</span> Timeline Track (Thời gian)
-                                  </span>
-                                  <span className={`text-[7px] font-bold px-1.5 py-0.5 rounded ${
-                                    (ovl.start_time || 0) === 0 && (ovl.end_time || 0) === 0
-                                      ? 'bg-indigo-950/80 text-indigo-300 border border-indigo-500/30'
-                                      : 'bg-amber-950/80 text-amber-300 border border-amber-500/30'
-                                  }`}>
-                                    {(ovl.start_time || 0) === 0 && (ovl.end_time || 0) === 0
-                                      ? 'Toàn bộ clip'
-                                      : `${(ovl.start_time || 0).toFixed(1)}s ➔ ${(ovl.end_time || 0) > 0 ? (ovl.end_time || 0).toFixed(1) + 's' : 'Hết clip'}`}
-                                  </span>
-                                </div>
-
-                                {/* ── Visual Mini Track Bar ── */}
-                                <div
-                                  className="relative h-4 bg-black rounded border border-gray-800 overflow-hidden cursor-pointer"
-                                  title="Click để nhảy tới vị trí trên timeline"
-                                  onClick={(e) => {
-                                    const rect = e.currentTarget.getBoundingClientRect();
-                                    const pct = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-                                    const newT = pct * (duration || 16);
-                                    setCurrentTime(newT);
-                                    if (videoRef.current) videoRef.current.currentTime = newT;
-                                  }}>
-                                  {/* ── Active Range Highlight ── */}
-                                  {(() => {
-                                    const totalDur = duration || 16;
-                                    const st = Math.max(0, Math.min(totalDur, ovl.start_time || 0));
-                                    const et = (ovl.end_time && ovl.end_time > 0) ? Math.min(totalDur, ovl.end_time) : totalDur;
-                                    const leftPct = (st / totalDur) * 100;
-                                    const widthPct = Math.max(2, ((et - st) / totalDur) * 100);
-                                    return (
-                                      <div
-                                        className="absolute top-0 bottom-0 bg-gradient-to-r from-pink-500 to-rose-500 opacity-80 border-x-2 border-white flex items-center justify-center shadow-inner"
-                                        style={{ left: `${leftPct}%`, width: `${widthPct}%` }}>
-                                        <span className="text-[6px] font-bold text-white tracking-tighter truncate px-0.5 select-none">
-                                          {st.toFixed(0)}s - {et.toFixed(0)}s
-                                        </span>
-                                      </div>
-                                    );
-                                  })()}
-                                  {/* ── Playhead Indicator ── */}
-                                  <div
-                                    className="absolute top-0 bottom-0 w-0.5 bg-cyan-300 shadow-sm pointer-events-none z-10"
-                                    style={{ left: `${((currentTime || 0) / (duration || 16)) * 100}%` }}
-                                  />
-                                </div>
-
-                                {/* Precise Numeric Inputs & Get Playhead Button */}
-                                <div className="grid grid-cols-2 gap-1.5">
-                                  <div>
-                                    <label className="text-[7px] text-gray-400 block mb-0.5">Bắt đầu (Start time)</label>
-                                    <div className="flex items-center gap-1">
-                                      <input
-                                        type="number"
-                                        min={0}
-                                        max={duration || 16}
-                                        step={0.5}
-                                        value={ovl.start_time ?? 0}
-                                        onChange={e => {
-                                          const val = Math.max(0, parseFloat(e.target.value) || 0);
-                                          const updated = editState.overlays.map((o, i) => i === idx ? { ...o, start_time: val } : o);
-                                          patchEdit({ overlays: updated });
-                                        }}
-                                        className="w-full bg-black/60 border border-gray-800 rounded px-1.5 py-0.5 text-[9px] text-white font-mono"
-                                      />
-                                      <button
-                                        type="button"
-                                        onClick={() => {
-                                          const updated = editState.overlays.map((o, i) => i === idx ? { ...o, start_time: parseFloat(currentTime.toFixed(1)) } : o);
-                                          patchEdit({ overlays: updated });
-                                        }}
-                                        className="px-1 py-0.5 bg-gray-800 hover:bg-gray-700 text-gray-300 rounded text-[7px] shrink-0 font-medium"
-                                        title="Lấy thời gian hiện tại của Playhead">
-                                        📍 Lấy
-                                      </button>
-                                    </div>
-                                  </div>
-
-                                  <div>
-                                    <label className="text-[7px] text-gray-400 block mb-0.5">Kết thúc (0 = hết clip)</label>
-                                    <div className="flex items-center gap-1">
-                                      <input
-                                        type="number"
-                                        min={0}
-                                        max={duration || 16}
-                                        step={0.5}
-                                        value={ovl.end_time ?? 0}
-                                        onChange={e => {
-                                          const val = Math.max(0, parseFloat(e.target.value) || 0);
-                                          const updated = editState.overlays.map((o, i) => i === idx ? { ...o, end_time: val } : o);
-                                          patchEdit({ overlays: updated });
-                                        }}
-                                        className="w-full bg-black/60 border border-gray-800 rounded px-1.5 py-0.5 text-[9px] text-white font-mono"
-                                      />
-                                      <button
-                                        type="button"
-                                        onClick={() => {
-                                          const updated = editState.overlays.map((o, i) => i === idx ? { ...o, end_time: parseFloat(currentTime.toFixed(1)) } : o);
-                                          patchEdit({ overlays: updated });
-                                        }}
-                                        className="px-1 py-0.5 bg-gray-800 hover:bg-gray-700 text-gray-300 rounded text-[7px] shrink-0 font-medium"
-                                        title="Lấy thời gian hiện tại của Playhead">
-                                        📍 Lấy
-                                      </button>
-                                    </div>
-                                  </div>
-                                </div>
-
-                                {/* ── Quick Presets Buttons ── */}
-                                <div className="flex gap-1 pt-1 border-t border-gray-800/60">
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      const updated = editState.overlays.map((o, i) => i === idx ? { ...o, start_time: 0, end_time: 20 } : o);
-                                      patchEdit({ overlays: updated });
-                                    }}
-                                    className="flex-1 py-1 bg-pink-950/60 hover:bg-pink-900/80 border border-pink-700/50 rounded text-[7px] font-bold text-pink-200 transition"
-                                    title="Chỉ hiện trong 20 giây đầu tiên">
-                                     ⏮ 20s Đầu
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      const updated = editState.overlays.map((o, i) => i === idx ? { ...o, start_time: 0, end_time: 10 } : o);
-                                      patchEdit({ overlays: updated });
-                                    }}
-                                    className="flex-1 py-1 bg-gray-800 hover:bg-gray-700 border border-gray-700 rounded text-[7px] font-bold text-gray-200 transition"
-                                    title="Chỉ hiện trong 10 giây đầu tiên">
-                                     ⏩ 10s Đầu
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      const total = duration || 16;
-                                      const updated = editState.overlays.map((o, i) => i === idx ? { ...o, start_time: Math.max(0, total - 20), end_time: total } : o);
-                                      patchEdit({ overlays: updated });
-                                    }}
-                                    className="flex-1 py-1 bg-gray-800 hover:bg-gray-700 border border-gray-700 rounded text-[7px] font-bold text-gray-200 transition"
-                                    title="Chỉ hiện trong 20 giây cuối clip">
-                                     ⏭ 20s Cuối
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      const updated = editState.overlays.map((o, i) => i === idx ? { ...o, start_time: 0, end_time: 0 } : o);
-                                      patchEdit({ overlays: updated });
-                                    }}
-                                    className="flex-1 py-1 bg-indigo-950/60 hover:bg-indigo-900/80 border border-indigo-700/50 rounded text-[7px] font-bold text-indigo-200 transition"
-                                    title="Hiện xuyên suốt toàn bộ video">
-                                     ▶▶ Toàn bộ
-                                  </button>
-                                </div>
-                              </div>
-
-                              {/* Layer Order (Z-Index) */}
-                              <div className="flex items-center justify-between pt-1 border-t border-gray-800/60">
-                                <span className="text-[8px] text-gray-400">Thứ tự layer:</span>
-                                <div className="flex gap-1">
-                                  <button
-                                    disabled={idx === 0}
-                                    onClick={() => {
-                                      if (idx === 0) return;
-                                      const arr = [...editState.overlays];
-                                      [arr[idx - 1], arr[idx]] = [arr[idx], arr[idx - 1]];
-                                      patchEdit({ overlays: arr });
-                                      setSelOverlayIdx(idx - 1);
-                                    }}
-                                    className="px-1.5 py-0.5 bg-gray-800 hover:bg-gray-700 disabled:opacity-30 rounded text-[7px] text-gray-300">
-                                    ▲ Lên
-                                  </button>
-                                  <button
-                                    disabled={idx === editState.overlays.length - 1}
-                                    onClick={() => {
-                                      if (idx === editState.overlays.length - 1) return;
-                                      const arr = [...editState.overlays];
-                                      [arr[idx], arr[idx + 1]] = [arr[idx + 1], arr[idx]];
-                                      patchEdit({ overlays: arr });
-                                      setSelOverlayIdx(idx + 1);
-                                    }}
-                                    className="px-1.5 py-0.5 bg-gray-800 hover:bg-gray-700 disabled:opacity-30 rounded text-[7px] text-gray-300">
-                                    ▼ Xuống
-                                  </button>
-                                </div>
-                              </div>
-                            </div>
-                          )}
-                        </div>
-                      );
-                    })}
-                  </div>
-                )}
-                </div>{/* ── end drag-drop zone ── */}
-              </Section>
-
-              {/* ── Blur Regions  ── */}
-              <Section id="section-blur" title="Blur Regions" icon={<Layers className="w-3 h-3 text-cyan-400" />} active={selectedLayer?.type === 'blur_box'} defaultOpen>
-                <p className="text-[9px] text-gray-400 mb-2 leading-tight">
-                  Enable Draw Mode → click-drag on preview to add blur/delogo boxes.
-                </p>
-
-                {/* ── Mode toggle ── */}
-                <div className="flex gap-1 mb-2">
-                  {[['blur','🫧 Blur'],['delogo','🔍 Delogo'],['inpaint','🧹 Remove']].map(([m, lbl]) => (
-                    <button key={m} onClick={() => setBoxMode(m)}
-                      className={`flex-1 py-1 rounded text-[8px] font-bold transition ${
-                        boxMode === m ? 'bg-cyan-700/80 text-cyan-100' : 'bg-gray-800 text-gray-500 hover:bg-gray-700'
-                      }`}>
-                      {lbl}
-                    </button>
-                  ))}
-                </div>
-
-                <div className="flex gap-1.5 mb-2">
-                  <button onClick={() => setDrawMode(!drawMode)}
-                    className={`flex-1 py-1.5 px-2 rounded-lg text-[9px] font-bold transition flex items-center justify-center gap-1.5 shadow ${
-                      drawMode ? 'bg-indigo-600 text-white ring-2 ring-indigo-400/50' : 'bg-gray-800 text-gray-300 hover:bg-gray-700'
-                    }`}>
-                    <span>🎯</span> {drawMode ? 'Draw Mode: ON' : 'Draw Mode: OFF'}
-                  </button>
-                  <button onClick={() => patchEdit({ blur_boxes: [] })}
-                    className="px-2 py-1.5 bg-red-950/60 hover:bg-red-900/80 border border-red-800/40 rounded-lg text-[9px] font-bold text-red-300 transition flex items-center gap-1">
-                    <Trash2 className="w-2.5 h-2.5" /> Clear All
-                  </button>
-                </div>
-
-                {/* ── Auto-detect buttons ── */}
-                <div className="flex gap-1 mb-2">
-                  <button disabled={!currentEditItem || detectingLogo}
-                    onClick={async () => {
-                      if (!currentEditItem) return;
-                      setDetectingLogo(true);
-                      try {
-                        const clipPath = currentEditItem.clip_path || currentEditItem.path || '';
-                        if (!clipPath) {
-                          alert('Clip chưa có đường dẫn tệp.');
-                          return;
-                        }
-                        const res = await post('/detect_logo', { clip_path: clipPath });
-                        const r = await res.json();
-                        if (res.ok && r.bbox) {
-                          const newBox = r.bbox.video_rel ? {
-                            x: r.bbox.x_rel,
-                            y: r.bbox.y_rel,
-                            w: r.bbox.w_rel,
-                            h: r.bbox.h_rel,
-                            video_rel: true,
-                            _vw: r.bbox._vw,
-                            _vh: r.bbox._vh,
-                            id: Date.now(),
-                            mode: boxMode || 'delogo'
-                          } : {
-                            ...r.bbox,
-                            id: Date.now(),
-                            mode: boxMode || 'delogo'
-                          };
-                          patchEdit({ blur_boxes: [...(st.blur_boxes || []), newBox] });
-                        } else {
-                          alert(r.detail || 'ℹ️ Không phát hiện thấy logo tĩnh ở các góc video này.');
-                        }
-                      } catch (err) {
-                        console.error('Auto logo error:', err);
-                        alert('Lỗi nhận diện logo: ' + (err.message || String(err)));
-                      }
-                      finally { setDetectingLogo(false); }
-                    }}
-                    className="flex-1 py-1.5 bg-indigo-900/60 hover:bg-indigo-800/70 border border-indigo-700/40 rounded-lg text-[8px] font-bold text-indigo-300 disabled:opacity-40 disabled:cursor-not-allowed transition">
-                    {detectingLogo ? '⏳ Detecting…' : '🔍 Auto Logo'}
-                  </button>
-                  <button disabled={!currentEditItem || detectingSubTracks}
-                    onClick={async () => {
-                      if (!currentEditItem || selEditIdx < 0) return;
-                      setDetectingSubTracks(true);
-                      try {
-                        const res = await post('/detect_subtitle_tracks', { clip_path: currentEditItem.clip_path });
-                        const r = await res.json();
-                        if (r.tracks && r.tracks.length > 0) {
-                          const newBoxes = r.tracks.map(tr => ({
-                            id:         Date.now() + Math.random(),
-                            x:          tr.bbox.x,
-                            y:          tr.bbox.y,
-                            w:          tr.bbox.w,
-                            h:          tr.bbox.h,
-                            mode:       boxMode || 'delogo',
-                            start_time: tr.start,
-                            end_time:   tr.end,
-                          }));
-                          const targetIdx = selEditIdx;
-                          setEditQueue(prev => prev.map((item, i) => {
-                            if (i !== targetIdx) return item;
-                            const cur = item.state?.blur_boxes || [];
-                            const updated = [...cur, ...newBoxes];
-                            post('/edit_queue/update', { index: targetIdx, patch: { blur_boxes: updated } });
-                            return { ...item, state: { ...item.state, blur_boxes: updated } };
-                          }));
-                          alert(`✨ AI RapidOCR: Detected ${r.tracks.length} timed subtitle segment(s)!`);
-                        } else {
-                          alert('ℹ️ No hardcoded subtitles detected.');
-                        }
-                      } catch (err) {
-                        console.error('Subtitle detection error:', err);
-                        alert('AI Subtitle detection failed. Please check terminal server window.');
-                      }
-                      finally { setDetectingSubTracks(false); }
-                    }}
-                    className="flex-1 py-1.5 bg-emerald-950/60 hover:bg-emerald-900/70 border border-emerald-700/40 rounded-lg text-[8px] font-bold text-emerald-300 disabled:opacity-40 disabled:cursor-not-allowed transition">
-                    {detectingSubTracks ? '⏳ Scanning…' : '✨ Auto Subtitle'}
-                  </button>
-                </div>
-                {/* AI sub-track detection ?? RapidOCR AI text detector */}
-                <button disabled={!currentEditItem || detectingSubTracks}
-                  onClick={async () => {
-                    if (!currentEditItem || selEditIdx < 0) return;
-                    setDetectingSubTracks(true);
-                    try {
-                      const res = await post('/detect_subtitle_tracks', { clip_path: currentEditItem.clip_path });
-                      const r = await res.json();
-                      if (r.device) setOcrInfo({ device: r.device, is_gpu: r.device.includes('GPU') });
-                      if (r.tracks && r.tracks.length > 0) {
-                        const newBoxes = r.tracks.map(tr => ({
-                          id:         Date.now() + Math.random(),
-                          x:          tr.bbox.x,
-                          y:          tr.bbox.y,
-                          w:          tr.bbox.w,
-                          h:          tr.bbox.h,
-                          mode:       boxMode || 'delogo',
-                          start_time: tr.start,
-                          end_time:   tr.end,
-                        }));
-                        const targetIdx = selEditIdx;
-                        setEditQueue(prev => prev.map((item, i) => {
-                          if (i !== targetIdx) return item;
-                          const cur = item.state?.blur_boxes || [];
-                          const updated = [...cur, ...newBoxes];
-                          post('/edit_queue/update', { index: targetIdx, patch: { blur_boxes: updated } });
-                          return { ...item, state: { ...item.state, blur_boxes: updated } };
-                        }));
-                        alert(`✨ AI RapidOCR: Detected ${r.tracks.length} timed subtitle segment(s)!`);
-                      } else { alert('ℹ️ No hardcoded subtitles detected.'); }
-                    } catch (err) {
-                      console.error('Subtitle detection error:', err);
-                      alert('AI Subtitle detection failed. Please check terminal server window.');
-                    }
-                    finally { setDetectingSubTracks(false); }
-                  }}
-                  className="w-full mb-2 py-1.5 bg-gradient-to-r from-indigo-900/80 to-purple-900/80 hover:from-indigo-800 hover:to-purple-800 border border-indigo-500/50 rounded-lg text-[9px] font-bold text-indigo-200 disabled:opacity-40 disabled:cursor-not-allowed transition shadow flex items-center justify-center gap-1.5">
-                  {detectingSubTracks ? (
-                    '🤖 AI RapidOCR Scanning...'
-                  ) : (
-                    <>
-                      <span>✨ AI Auto Subtitle (RapidOCR)</span>
-                      <span className={`text-[7px] px-1.5 py-0.2 rounded font-mono font-bold ${ocrInfo.is_gpu ? 'bg-emerald-950/90 text-emerald-300 border border-emerald-500/50' : 'bg-gray-800 text-gray-400'}`}>
-                        {ocrInfo.is_gpu ? '⚡ GPU' : 'CPU'}
-                      </span>
-                    </>
-                  )}
-                </button>
-
-                {/* ── Bulk Subtitle All Clips  ── */}
-                {bulkSubJob ? (
-                  <div className="w-full mb-2 rounded-lg border border-violet-600/50 bg-violet-950/60 px-2 py-1.5">
-                    <div className="flex items-center justify-between mb-1">
-                      <span className="text-[8px] font-bold text-violet-300 flex items-center gap-1">
-                        🤖 Bulk Subtitle
-                        <span className="text-[7px] px-1 py-0.2 bg-emerald-950/80 text-emerald-300 border border-emerald-500/40 rounded font-mono">
-                          {bulkSubJob.device || (ocrInfo.is_gpu ? 'GPU' : 'CPU')}
-                        </span>
-                        {bulkSubJob.status === 'done'
-                          ? <span className="text-emerald-400">✅ Done!</span>
-                          : <span className="animate-pulse">Scanning…</span>}
-                      </span>
-                      <span className="text-[8px] font-mono text-violet-400 tabular-nums flex items-center gap-1">
-                        {bulkSubJob.workers && bulkSubJob.status !== 'done' && (
-                          <span className="text-fuchsia-400" title="Concurrent workers">×{bulkSubJob.workers}</span>
-                        )}
-                        {bulkSubJob.done}/{bulkSubJob.total}
-                      </span>
-                    </div>
-                    {/* ── Progress bar ── */}
-                    <div className="w-full h-1 bg-gray-800 rounded-full overflow-hidden mb-1">
-                      <div className="h-full bg-gradient-to-r from-violet-500 to-purple-400 transition-all duration-300 rounded-full"
-                        style={{ width: `${bulkSubJob.total > 0 ? (bulkSubJob.done / bulkSubJob.total) * 100 : 0}%` }} />
-                    </div>
-                    {/* ── In-flight clips list ── */}
-                    {(bulkSubJob.current_clips || []).length > 0 && (
-                      <div className="space-y-0.5">
-                        {(bulkSubJob.current_clips || []).map(name => (
-                          <p key={name} className="text-[7px] text-gray-500 truncate">⚙ {name}</p>
-                        ))}
-                      </div>
-                    )}
-                    {Object.keys(bulkSubJob.errors || {}).length > 0 && (
-                      <p className="text-[7px] text-red-400 mt-0.5">
-                        ⚠ {Object.keys(bulkSubJob.errors).length} error(s)
-                      </p>
-                    )}
-                    {bulkSubJob.status === 'done' && (
-                      <div className="flex gap-1 mt-1">
-                        <button onClick={() => {
-  // ── Pull server-authoritative state ──
-  // (incl. newly-added blur_boxes)
-  // ── then force-replace so the current ──
-  // clip's panel refreshes too.
-                          fetch(`${API}/edit_queue`).then(r => r.json()).then(data => {
-                            const serverClips = data.clips || [];
-                            if (serverClips.length > 0) setEditQueue(serverClips);
-                          }).catch(() => {});
-                          setBulkSubJob(null);
-                          clearInterval(bulkSubPollRef.current);
-                        }} className="flex-1 text-[7px] py-0.5 rounded bg-emerald-900/60 text-emerald-300 hover:bg-emerald-800/80 transition">
-                          ✅ Apply & Dismiss
-                        </button>
-                        <button onClick={() => {
-                          setBulkSubJob(null);
-                          clearInterval(bulkSubPollRef.current);
-                        }} className="text-[7px] px-2 py-0.5 rounded bg-gray-800 text-gray-500 hover:text-gray-300 transition">
-                          ✕
-                        </button>
-                      </div>
-                    )}
-                  </div>
-                ) : (
-                  <button
-                    disabled={editQueue.length === 0 || detectingSubTracks}
-                    onClick={async () => {
-                      if (editQueue.length === 0) return;
-                      const clipPaths = editQueue
-                        .map(item => item.clip_path || item.path)
-                        .filter(Boolean);
-                      try {
-                        const res = await post('/detect_subtitle_tracks_bulk', {
-                          clip_paths: clipPaths,
-                          box_mode: boxMode || 'delogo',
-                        });
-                        const { job_id } = await res.json();
-                        setBulkSubJob({ jobId: job_id, status: 'running', total: clipPaths.length, done: 0, current_clip: '', errors: {} });
-  // ── Poll every ──
-  // 1.5s until done
-                        bulkSubPollRef.current = setInterval(async () => {
-                          try {
-                            const s = await fetch(`${API}/detect_subtitle_tracks_bulk/${job_id}`).then(r => r.json());
-                            if (s && s.device) setOcrInfo({ device: s.device, is_gpu: s.device.includes('GPU') });
-                            setBulkSubJob(prev => prev?.jobId === job_id ? { ...s, jobId: job_id } : prev);
-                            if (s.status === 'done') clearInterval(bulkSubPollRef.current);
-                          } catch {/* ── keep polling ── */}
-                        }, 1500);
-                      } catch (err) {
-                        alert('Bulk subtitle scan failed: ' + err.message);
-                      }
-                    }}
-                    className="w-full mb-2 py-1.5 bg-gradient-to-r from-violet-900/80 to-fuchsia-900/80 hover:from-violet-800 hover:to-fuchsia-800 border border-violet-500/50 rounded-lg text-[9px] font-bold text-violet-200 disabled:opacity-40 disabled:cursor-not-allowed transition shadow flex items-center justify-center gap-1.5">
-                    <span>🤖 Bulk Subtitle All ({editQueue.length} clips)</span>
-                    <span className={`text-[7px] px-1.5 py-0.2 rounded font-mono font-bold ${ocrInfo.is_gpu ? 'bg-emerald-950/90 text-emerald-300 border border-emerald-500/50' : 'bg-gray-800 text-gray-400'}`}>
-                      {ocrInfo.is_gpu ? '⚡ GPU' : 'CPU'}
-                    </span>
-                  </button>
-                )}
-
-                <div className="bg-gray-900/90 border border-gray-800 rounded-lg p-1 max-h-28 overflow-y-auto space-y-1 mb-2">
-                  {(st.blur_boxes || []).length === 0 ? (
-                    <p className="text-[8px] text-gray-600 text-center py-2 italic">No blur/delogo boxes added</p>
-                  ) : (
-                    (st.blur_boxes || []).map((b, idx) => (
-                      <div key={b.id || idx}
-                        onClick={() => setSelBlurBoxIdx(idx)}
-                        className={`flex items-center justify-between px-2 py-1 rounded text-[9px] font-mono cursor-pointer transition ${
-                          selBlurBoxIdx === idx ? 'bg-indigo-600/30 border border-indigo-500/50 text-white' : 'text-gray-400 hover:bg-gray-800/50'
-                        }`}>
-                        <span className="truncate">
-                          {b.mode === 'delogo' ? '🔍' : b.mode === 'inpaint' ? '🧹' : '🫧'} #{idx + 1} [{b.x},{b.y} {b.w}x{b.h}]
-                          {((b.start_time !== undefined && b.start_time >= 0) || (b.end_time !== undefined && b.end_time > 0)) && (
-                            <span className={`font-bold ml-1 px-1 py-0.2 rounded text-[7px] ${
-                              (currentTime >= (b.start_time || 0) && currentTime <= (b.end_time || 9999))
-                                ? 'text-amber-300 bg-amber-950/80 border border-amber-500/40'
-                                : 'text-gray-500 bg-gray-900/60'
-                            }`}>
-                              ⏱{(b.start_time || 0).toFixed(1)}s-{(b.end_time || 0).toFixed(1)}s
-                            </span>
-                          )}
-                          {b.tracked && <span className="text-emerald-400 ml-1">🎯</span>}
-                        </span>
-                        {/* ── per-box mode toggle ── */}
-                        <div className="flex items-center gap-1 shrink-0">
-                          <button onClick={(e) => {
-                            e.stopPropagation();
-                            // Cycle: blur → delogo → inpaint → blur
-                            const cycle = { blur: 'delogo', delogo: 'inpaint', inpaint: 'blur' };
-                            const updated = (st.blur_boxes||[]).map((box, i) =>
-                              i === idx ? { ...box, mode: cycle[box.mode] || 'blur' } : box
-                            );
-                            patchEdit({ blur_boxes: updated });
-                          }} className="text-gray-600 hover:text-cyan-400 p-0.5 text-[7px]" title="Cycle mode: blur / delogo / inpaint">🔄</button>
-                          <button onClick={(e) => {
-                            e.stopPropagation();
-                            patchEdit({ blur_boxes: (st.blur_boxes || []).filter((_, i) => i !== idx) });
-                            if (selBlurBoxIdx === idx) setSelBlurBoxIdx(-1);
-                          }} className="text-gray-500 hover:text-red-400 p-0.5">×</button>
-                        </div>
-                      </div>
-                    ))
-                  )}
-                </div>
-
-                <div className="flex gap-1.5 justify-between">
-                  <button onClick={() => {
-                    if (selBlurBoxIdx >= 0 && st.blur_boxes) {
-                      patchEdit({ blur_boxes: st.blur_boxes.filter((_, i) => i !== selBlurBoxIdx) });
-                      setSelBlurBoxIdx(-1);
-                    }
-                  }} disabled={selBlurBoxIdx < 0}
-                    className="px-2 py-1 bg-gray-800 hover:bg-gray-700 disabled:opacity-40 disabled:cursor-not-allowed rounded text-[9px] text-gray-300 transition">
-                    Remove Selected
-                  </button>
-
-                  <button
-                    disabled={selBlurBoxIdx < 0 || !currentEditItem}
-                    onClick={async () => {
-                      const box = (st.blur_boxes || [])[selBlurBoxIdx];
-                      if (!box || !currentEditItem) return;
-                      const startSec = videoRef.current?.currentTime || 0;
-                      const clipPath = currentEditItem.clip_path || currentEditItem.path || '';
-                      if (!clipPath) { alert('❌ Không tìm thấy đường dẫn clip.'); return; }
-                      if (!confirm(`🎯 Track Object\n\nCSRT-track box #${selBlurBoxIdx+1} (${box.w}×${box.h}px)\nStarting from ${startSec.toFixed(1)}s\n\nTime: 10-60s depending on video length. Proceed?`)) return;
-                      try {
-                        // post() returns a raw Response — must parse JSON
-                        const resp = await post('/track_object', {
-                          clip_path: clipPath,
-                          bbox: { x: box.x, y: box.y, w: box.w, h: box.h },
-                          start_time: startSec,
-                        });
-                        const r = await resp.json();
-                        if (r.track_file) {
-                          const updated = (st.blur_boxes || []).map((b, i) =>
-                            i === selBlurBoxIdx
-                              ? { ...b, tracked: true, track_file: r.track_file }
-                              : b
-                          );
-                          patchEdit({ blur_boxes: updated });
-                          alert(`✅ Tracking done! ${r.frame_count} frames. Blur will follow object during export.`);
-                        } else {
-  // ── Include server error detail if available ──
-  // (404 detail, 422 body, etc.)
-                          const errMsg = r.error || r.detail || JSON.stringify(r);
-                          alert('❌ Tracking failed: ' + errMsg);
-                        }
-                      } catch (e) { alert('Tracking error: ' + e.message); }
-                    }}
-                    className={`px-2.5 py-1 border rounded text-[9px] font-bold transition flex items-center gap-1 ${
-                      selBlurBoxIdx >= 0 && currentEditItem
-                        ? 'bg-emerald-950/70 hover:bg-emerald-900 border-emerald-700/50 text-emerald-300'
-                        : 'bg-gray-800/40 border-gray-700/30 text-gray-600 cursor-not-allowed opacity-40'
-                    }`}>
-                    🎯 Track Object
-                  </button>
-                </div>
-
-                {/* AI Remove Object (Inpaint) */}
-                {(st.blur_boxes||[]).some(b => b.mode === 'inpaint') && (
-                  <div className="mt-2">
-                    {inpaintJob && inpaintJob.status === 'running' ? (
-                      <div className="w-full rounded-lg bg-gray-900 border border-amber-700/50 p-2">
-                        <div className="flex items-center justify-between mb-1">
-                          <span className="text-[8px] font-bold text-amber-300">🧹 Removing object…</span>
-                          <span className="text-[8px] text-amber-400">{Math.round((inpaintJob.pct||0)*100)}%</span>
-                        </div>
-                        <div className="w-full h-1 bg-gray-800 rounded-full overflow-hidden">
-                          <div className="h-full bg-amber-500 transition-all duration-500" style={{width: `${Math.round((inpaintJob.pct||0)*100)}%`}} />
-                        </div>
-                        <p className="text-[7px] text-gray-400 mt-1 truncate">{inpaintJob.msg}</p>
-                      </div>
-                    ) : inpaintJob && inpaintJob.status === 'done' ? (
-                      <div className="w-full rounded-lg bg-emerald-950/70 border border-emerald-700/50 p-2">
-                        <p className="text-[8px] text-emerald-300 font-bold">✅ Done! Output saved.</p>
-                        <p className="text-[7px] text-gray-400 truncate">{inpaintJob.output_path}</p>
-                        <button onClick={() => setInpaintJob(null)}
-                          className="mt-1 text-[7px] text-gray-500 hover:text-gray-300">Dismiss</button>
-                      </div>
-                    ) : inpaintJob && inpaintJob.status === 'error' ? (
-                      <div className="w-full rounded-lg bg-red-950/70 border border-red-700/50 p-2">
-                        <p className="text-[8px] text-red-300 font-bold">❌ Error</p>
-                        <p className="text-[7px] text-gray-400 truncate">{inpaintJob.error}</p>
-                        <button onClick={() => setInpaintJob(null)}
-                          className="mt-1 text-[7px] text-gray-500 hover:text-gray-300">Dismiss</button>
-                      </div>
-                    ) : (
-                      <button
-                        disabled={!currentEditItem}
-                        onClick={async () => {
-                          if (!currentEditItem) return;
-                          const boxes = (st.blur_boxes||[]).filter(b => b.mode === 'inpaint');
-                          if (!boxes.length) { alert('No inpaint boxes found.'); return; }
-                          if (!confirm(`🧹 AI Remove Object\n\nWill process ${boxes.length} inpaint region(s) using ProPainter GPU (NVIDIA RTX 3050 acceleration) in:\n${currentEditItem.clip_path}\n\nThe output is saved as a new _inpainted file alongside the original.\n\nProceed?`)) return;
-                          try {
-                            const res = await post('/inpaint_object', {
-                              clip_path: currentEditItem.clip_path,
-                              blur_boxes: boxes,
-                            });
-                            const r = await res.json();
-                            if (!r.job_id) { alert('Failed to start: ' + (r.error || r.detail || 'unknown')); return; }
-                            setInpaintJob({ jobId: r.job_id, status: 'running', pct: 0, msg: 'Starting ProPainter…' });
-  // ── Poll progress every 2s ──
-const poll = async () => {
-                              try {
-                                const s = await fetch(`${API}/inpaint_status/${r.job_id}`).then(x => x.json());
-                                setInpaintJob(prev => prev?.jobId === r.job_id ? { ...prev, ...s, jobId: r.job_id } : prev);
-                                if (s.status === 'running') setTimeout(poll, 2000);
-                              } catch { setTimeout(poll, 3000); }
-                            };
-                            setTimeout(poll, 2000);
-                          } catch(e) { alert('Error: ' + e.message); }
-                        }}
-                        className="w-full py-1.5 bg-amber-950/70 hover:bg-amber-900/80 border border-amber-700/50 rounded-lg text-[8px] font-bold text-amber-300 disabled:opacity-40 disabled:cursor-not-allowed transition flex items-center justify-center gap-1.5">
-                        🧹 AI Remove Object
-                      </button>
-                    )}
-                  </div>
-                )}
-              </Section>
-
-              <Section id="section-video" title="Biến đổi & Cắt góc Video (Video Transform & Crop)" icon={<Move className="w-3 h-3 text-indigo-400" />} active={selectedLayer?.type === 'video'} defaultOpen={selectedLayer?.type === 'video'}>
-                {/* Crop Action Toolbar */}
-                <div className="flex items-center gap-1.5 pb-1 border-b border-gray-800/60">
-                  <button
-                    onClick={() => {
-                      selectAndFocusLayer('video');
-                      setIsCroppingVideo(p => !p);
-                    }}
-                    className={`flex-1 py-1.5 px-2 rounded-lg text-[9px] font-bold flex items-center justify-center gap-1 transition shadow ${
-                      isCroppingVideo
-                        ? 'bg-amber-600 hover:bg-amber-500 text-white ring-2 ring-amber-400/50 animate-pulse'
-                        : 'bg-indigo-600 hover:bg-indigo-500 text-white'
-                    }`}>
-                    <Crop className="w-3 h-3" /> {isCroppingVideo ? '✓ Đang mở Crop (Bấm xong)' : '✂️ Mở Cắt góc (Crop)'}
-                  </button>
-                  <button
-                    onClick={() => {
-                      patchEdit({
-                        crop_top: 0.0, crop_bottom: 0.0, crop_left: 0.0, crop_right: 0.0,
-                        source_mask_top: 0.0, source_mask_bottom: 0.0,
-                        video_x: 0, video_y: 0, video_w_scale: 1.0, video_h_scale: 1.0
-                      });
-                      setIsCroppingVideo(false);
-                    }}
-                    className="py-1.5 px-2 bg-gray-800 hover:bg-gray-700 text-gray-300 rounded-lg text-[9px] transition shrink-0"
-                    title="Đặt lại toàn bộ vị trí và crop về mặc định">
-                    ↺ Đặt lại
-                  </button>
-                </div>
-
-                {/* Quick Aspect Ratio Chips */}
-                <div className="space-y-1">
-                  <label className="text-[8px] text-gray-500 font-semibold block">Tỉ lệ cắt góc nhanh</label>
-                  <div className="grid grid-cols-5 gap-1">
-                    {[
-                      { label: 'Tự do', t: 0, b: 0, l: 0, r: 0 },
-                      { label: '9:16', t: 0, b: 0, l: 0.22, r: 0.22 },
-                      { label: '16:9', t: 0.22, b: 0.22, l: 0, r: 0 },
-                      { label: '1:1',  t: 0.12, b: 0.12, l: 0.12, r: 0.12 },
-                      { label: '4:5',  t: 0.10, b: 0.10, l: 0.18, r: 0.18 },
-                    ].map(preset => (
-                      <button
-                        key={preset.label}
-                        onClick={() => {
-                          selectAndFocusLayer('video');
-                          setIsCroppingVideo(true);
-                          patchEdit({
-                            crop_top: preset.t, crop_bottom: preset.b,
-                            crop_left: preset.l, crop_right: preset.r,
-                            source_mask_top: preset.t, source_mask_bottom: preset.b
-                          });
-                        }}
-                        className="py-1 px-1 bg-gray-900 hover:bg-indigo-900/40 border border-gray-800 hover:border-indigo-600 rounded text-[8px] font-mono text-gray-300 text-center transition">
-                        {preset.label}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                {/* 4-Edge Crop Sliders */}
-                <div className="space-y-1.5 pt-1 border-t border-gray-800/40">
-                  <span className="text-[8px] text-gray-400 font-bold uppercase tracking-wider block">4 Mép Cắt Video (Crop Margins)</span>
-                  <div className="grid grid-cols-2 gap-2">
-                    <Slider label="Top (Trên)" value={st.crop_top ?? st.source_mask_top ?? 0} min={0} max={0.45} step={0.01}
-                      onChange={v => patchEdit({ crop_top: v, source_mask_top: v })} />
-                    <Slider label="Bottom (Dưới)" value={st.crop_bottom ?? st.source_mask_bottom ?? 0} min={0} max={0.45} step={0.01}
-                      onChange={v => patchEdit({ crop_bottom: v, source_mask_bottom: v })} />
-                    <Slider label="Left (Trái)" value={st.crop_left ?? 0} min={0} max={0.45} step={0.01}
-                      onChange={v => patchEdit({ crop_left: v })} />
-                    <Slider label="Right (Phải)" value={st.crop_right ?? 0} min={0} max={0.45} step={0.01}
-                      onChange={v => patchEdit({ crop_right: v })} />
-                  </div>
-                </div>
-
-                {/* Transform (X, Y Offset, Scales) */}
-                <div className="space-y-1.5 pt-1 border-t border-gray-800/40">
-                  <span className="text-[8px] text-gray-400 font-bold uppercase tracking-wider block">Vị trí & Phóng to</span>
-                  <div className="grid grid-cols-2 gap-2">
-                    <Slider label="X Offset" value={st.video_x ?? 0} min={-500} max={500} onChange={v => patchEdit({ video_x: v })} unit="px" />
-                    <Slider label="Y Offset" value={st.video_y ?? 0} min={-800} max={800} onChange={v => patchEdit({ video_y: v })} unit="px" />
-                  </div>
-                  <div className="grid grid-cols-2 gap-2">
-                    <Slider label="Width Scale" value={st.video_w_scale ?? 1.0} min={0.5} max={2.0} step={0.01} onChange={v => patchEdit({ video_w_scale: v })} />
-                    <Slider label="Height Scale" value={st.video_h_scale ?? 1.0} min={0.5} max={2.0} step={0.01} onChange={v => patchEdit({ video_h_scale: v })} />
-                  </div>
-                </div>
-              </Section>
-
-
-              <Section title="Deep Copyright Evasion 🛡️" icon={<Shield className="w-3 h-3 text-emerald-400" />}>
-                <Toggle label="Auto MD5 Hash Shift" value={st.change_md5 ?? true} onChange={v => patchEdit({ change_md5: v })} icon={<Shield className="w-3 h-3 text-indigo-400" />} />
-
-
-                <Toggle label="Color Grade" value={st.color_grade} onChange={v => patchEdit({ color_grade: v })} icon={<Palette className="w-3 h-3" />} />
-                <Toggle label="Flip H" value={st.flip_h} onChange={v => patchEdit({ flip_h: v })} icon={<FlipHorizontal className="w-3 h-3" />} />
-                <Toggle label="Flip V" value={st.flip_v} onChange={v => patchEdit({ flip_v: v })} icon={<FlipVertical className="w-3 h-3" />} />
-                <Toggle label="Micro-Rotate 1.2°" value={st.micro_rotate} onChange={v => patchEdit({ micro_rotate: v })} icon={<RotateCw className="w-3 h-3" />} />
-                <Toggle label="Vignette 3D" value={st.vignette} onChange={v => patchEdit({ vignette: v })} icon={<Layers className="w-3 h-3" />} />
-                {st.vignette && <Slider label="Intensity" value={st.vignette_strength ?? 50} min={5} max={100} onChange={v => patchEdit({ vignette_strength: v })} unit="%" />}
-
-                <Toggle label="Smart Zoom 2%" value={st.smart_zoom} onChange={v => patchEdit({ smart_zoom: v })} icon={<Move className="w-3 h-3" />} />
-                <Slider label="Hue Shift" value={st.hue_shift} min={-180} max={180} onChange={v => patchEdit({ hue_shift: v })} unit="°" />
-                <Slider label="Saturation" value={st.saturation} min={0.5} max={2.0} step={0.05} onChange={v => patchEdit({ saturation: v })} />
-                {/* Film Grain — preview overlay is drawn on canvas when ON */}
-                <div className={`rounded transition-all ${st.add_grain ? 'bg-orange-950/30 border border-orange-500/20 px-1 pt-0.5 pb-1' : ''}`}>
-                  <Toggle label="Film Grain" value={st.add_grain} onChange={v => patchEdit({ add_grain: v })} icon={<Droplets className={`w-3 h-3 ${st.add_grain ? 'text-orange-400' : ''}`} />} />
-                  {st.add_grain && (
-                    <div className="flex items-center gap-1 pl-5 mt-0.5">
-                      <span className="w-1.5 h-1.5 rounded-full bg-orange-400 animate-pulse" />
-                      <span className="text-[7px] text-orange-300 font-mono">GRAIN ×{st.grain_strength || 3} · live overlay ↑</span>
-                    </div>
-                  )}
-                </div>
-                {st.add_grain && <Slider label="Strength" value={st.grain_strength} min={1} max={10} onChange={v => patchEdit({ grain_strength: v })} />}
-
-                {/* Speed ±2% — sets video.playbackRate in preview for real-time feel */}
-                <div className={`rounded transition-all ${st.speed_tweak ? 'bg-amber-950/30 border border-amber-500/20 px-1 pt-0.5 pb-1' : ''}`}>
-                  <Toggle label="Speed ±2%" value={st.speed_tweak} onChange={v => patchEdit({ speed_tweak: v })} icon={<Zap className={`w-3 h-3 ${st.speed_tweak ? 'text-amber-400' : 'text-amber-400'}`} />} />
-                  {st.speed_tweak && (
-                    <div className="flex items-center gap-1 pl-5 mt-0.5">
-                      <span className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse" />
-                      <span className="text-[7px] text-amber-300 font-mono">1.0204× · preview is live ↑</span>
-                    </div>
-                  )}
-                </div>
-
-                {/* Audio Pitch ±3% — export only, no browser API for pitch shift */}
-                <div className={`rounded transition-all ${st.audio_pitch ? 'bg-emerald-950/30 border border-emerald-500/20 px-1 pt-0.5 pb-1' : ''}`}>
-                  <Toggle label="Audio Pitch ±3%" value={st.audio_pitch} onChange={v => patchEdit({ audio_pitch: v })} icon={<Zap className={`w-3 h-3 ${st.audio_pitch ? 'text-emerald-400' : 'text-emerald-400'}`} />} />
-                  {st.audio_pitch && (
-                    <div className="flex items-center gap-1 pl-5 mt-0.5">
-                      <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
-                      <span className="text-[7px] text-emerald-300 font-mono">+3% pitch · applied on export</span>
-                    </div>
-                  )}
-                </div>
-
-                {/* Audio Spectrum EQ — export only */}
-                <div className={`rounded transition-all ${st.audio_eq ? 'bg-cyan-950/30 border border-cyan-500/20 px-1 pt-0.5 pb-1' : ''}`}>
-                  <Toggle label="Audio Spectrum EQ" value={st.audio_eq} onChange={v => patchEdit({ audio_eq: v })} icon={<Zap className={`w-3 h-3 ${st.audio_eq ? 'text-cyan-400' : 'text-cyan-400'}`} />} />
-                  {st.audio_eq && (
-                    <div className="flex items-center gap-1 pl-5 mt-0.5">
-                      <span className="w-1.5 h-1.5 rounded-full bg-cyan-400 animate-pulse" />
-                      <span className="text-[7px] text-cyan-300 font-mono">EQ + highpass + lowpass · on export</span>
-                    </div>
-                  )}
-                </div>
-              </Section>
-
-
-              <Section title="Background" icon={<Image className="w-3 h-3" />}>
-                {/* Background type ?? matches the Blurred/Image/Video from original app */}
-                <div className="flex gap-1">
-                  {[['blur', 'Blurred'], ['image', 'Image'], ['video', 'Video']].map(([v, label]) => (
-                    <button key={v} onClick={() => patchEdit({ bg_type: v })}
-                      className={`flex-1 py-1 rounded text-[9px] transition ${st.bg_type === v ? 'bg-indigo-600 text-white' : 'bg-gray-800 text-gray-500 hover:text-gray-300'}`}>
-                      {label}
-                    </button>
-                  ))}
-                </div>
-                {st.bg_type === 'image' && (
-                  <div className="flex gap-1 items-center">
-                    <input readOnly value={st.bg_image_path ? st.bg_image_path.split(/[\\/]/).pop() : 'No image'}
-                      className="flex-1 bg-gray-900 border border-gray-800 rounded p-1 text-[9px] text-gray-500 truncate" />
-                    <button onClick={() => post('/dialog/pick_bg_image', {}).then(r => r.json()).then(d => {
-                      if (d.path) {
-                        if (/\.(mp4|mov|webm|mkv|avi|ts|m4v)$/i.test(d.path)) {
-                          patchEdit({ bg_type: 'video', bg_video_path: d.path, bg_image_path: '' });
-                        } else {
-                          patchEdit({ bg_image_path: d.path });
-                        }
-                      }
-                    })}
-                      className="px-2 py-1 bg-gray-800 hover:bg-gray-700 rounded text-[9px] text-white">…</button>
-                  </div>
-                )}
-                {st.bg_type === 'video' && (
-                  <div className="flex gap-1 items-center">
-                    <input readOnly value={st.bg_video_path ? st.bg_video_path.split(/[\\/]/).pop() : 'No video'}
-                      className="flex-1 bg-gray-900 border border-gray-800 rounded p-1 text-[9px] text-gray-500 truncate" />
-                    <button onClick={() => post('/dialog/pick_bg_video', {}).then(r => r.json()).then(d => {
-                      if (d.path) {
-                        if (/\.(jpg|jpeg|png|webp|bmp|gif)$/i.test(d.path)) {
-                          patchEdit({ bg_type: 'image', bg_image_path: d.path, bg_video_path: '' });
-                        } else {
-                          patchEdit({ bg_video_path: d.path });
-                        }
-                      }
-                    })}
-                      className="px-2 py-1 bg-gray-800 hover:bg-gray-700 rounded text-[9px] text-white">…</button>
-                  </div>
-                )}
-              </Section>
-
-              <Section id="section-subtitles" title="Subtitles" icon={<MessageSquare className="w-3 h-3 text-emerald-400" />} active={selectedLayer?.type === 'subtitle'} defaultOpen={selectedLayer?.type === 'subtitle'}>
-                <Toggle label="Enable" value={st.subtitles} onChange={v => patchEdit({ subtitles: v })} icon={<Eye className="w-3 h-3" />} />
-                {st.subtitles && <>
-                  {/* ── Engine selector ── */}
-                  <div className="bg-gray-900/60 rounded-lg p-2 border border-gray-800/50">
-                    <p className="text-[8px] text-gray-500 uppercase tracking-widest mb-1.5">🤖 Sub Engine</p>
-                    <div className="flex gap-1">
-                      {[['gemini_fallback','Gemini+FB'], ['gemini','Gemini'], ['whisper','Whisper']].map(([v,lbl]) => (
-                        <button key={v} onClick={() => patchEdit({ sub_engine: v })}
-                          className={`flex-1 py-1 rounded text-[8px] font-medium transition ${
-                            (st.sub_engine || 'gemini_fallback') === v
-                              ? 'bg-indigo-600 text-white shadow-md shadow-indigo-900/40'
-                              : 'bg-gray-800 text-gray-400 hover:bg-gray-700'
-                          }`}>{lbl}</button>
-                      ))}
-                    </div>
-                    {(st.sub_engine || 'gemini_fallback') === 'gemini_fallback' && (
-                      <p className="text-[7px] text-gray-600 mt-1">Gemini → fallback Whisper nếu lỗi</p>
-                    )}
-                  </div>
-
-                  <select value={st.sub_style} onChange={e => patchEdit({ sub_style: e.target.value })}
-                    className="w-full bg-gray-900 border border-gray-800 rounded-lg p-1 text-[9px] text-gray-200 outline-none">
-                    <option value="Normal">Normal</option>
-                    <option value="Word Pop">Word Pop</option>
-                    <option value="Viral Bounce">🔥 Viral Bounce (TikTok/Reels)</option>
-                    <option value="Highlight Line">Highlight Line</option>
-                  </select>
-
-                  {/* ── Transcribe On-Demand Button ── */}
-                  <div className="flex gap-2 items-center">
-                    <button
-                      onClick={handleTranscribeSub}
-                      disabled={transcribingSub}
-                      className={`flex-1 flex items-center justify-center gap-1.5 py-1.5 px-3 rounded-lg text-[9px] font-bold shadow-md transition ${
-                        transcribingSub
-                          ? 'bg-emerald-900/60 text-emerald-300 border border-emerald-500/40 cursor-wait'
-                          : 'bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white shadow-emerald-950/40 cursor-pointer active:scale-98'
-                      }`}>
-                      {transcribingSub ? (
-                        <>
-                          <Loader2 className="w-3 h-3 animate-spin text-emerald-300" />
-                          <span>Đang bóc phụ đề ({st.sub_engine === 'whisper' ? 'Whisper' : 'Gemini'})...</span>
-                        </>
-                      ) : (
-                        <>
-                          <Mic className="w-3 h-3" />
-                          <span>🎙 Tạo Sub Ngay ({st.sub_engine === 'whisper' ? 'Whisper' : 'Gemini'})</span>
-                        </>
-                      )}
-                    </button>
-                    {st.srt_content && (
-                      <span className="text-[8px] text-emerald-400 bg-emerald-950/60 border border-emerald-800/40 px-1.5 py-0.5 rounded flex items-center gap-1">
-                        ✓ Đã có sub
-                      </span>
-                    )}
-                  </div>
-
-                  {/* ── Sub font face ── */}
-                  <div className="bg-gray-900/60 rounded-lg p-2 border border-gray-800/50">
-                    <p className="text-[8px] text-gray-500 uppercase tracking-widest mb-1.5">🔤 Sub Font</p>
-                    <FontPicker value={st.sub_font_name || 'arialbd'} onChange={v => patchEdit({ sub_font_name: v })} />
-                    <div className="flex gap-1.5">
-                      <Toggle label="UPPERCASE" value={st.sub_uppercase || false} onChange={v => patchEdit({ sub_uppercase: v })} />
-                      <Toggle label="Bold" value={st.sub_bold !== false} onChange={v => patchEdit({ sub_bold: v })} />
-                      <Toggle label="Italic" value={st.sub_italic || false} onChange={v => patchEdit({ sub_italic: v })} />
-                    </div>
-                  </div>
-
-                  <Slider label="Font Size" value={st.sub_font_size} min={18} max={140} onChange={v => patchEdit({ sub_font_size: v })} unit="px" />
-                  <div className="grid grid-cols-2 gap-2">
-                    <Slider label="Y Margin (Đáy)" value={st.sub_margin_v} min={20} max={1800} onChange={v => patchEdit({ sub_margin_v: v })} unit="px" />
-                    <Slider label="X Offset (Ngang)" value={st.sub_x ?? 0} min={-500} max={500} onChange={v => patchEdit({ sub_x: v })} unit="px" />
-                  </div>
-                  {(st.sub_x || 0) !== 0 && (
-                    <div className="flex justify-end">
-                      <button onClick={() => patchEdit({ sub_x: 0 })} className="text-[8px] text-amber-400 hover:text-amber-300 transition underline cursor-pointer">
-                        ↺ Đưa phụ đề về giữa (Reset X)
-                      </button>
-                    </div>
-                  )}
-
-                  {/* ── CapCut-style opaque background box ── */}
-                  <div className="bg-gray-900/60 rounded-lg p-2 border border-gray-800/50 space-y-1.5">
-                    <p className="text-[8px] text-gray-500 uppercase tracking-widest mb-1">🟥 Nền Bo Chữ (CapCut)</p>
-                    <Toggle label="Bật nền hộp" value={st.sub_bg_box || false} onChange={v => patchEdit({ sub_bg_box: v })} />
-                    {st.sub_bg_box && <>
-                      <ColorPicker
-                        label="Màu nền hộp"
-                        value={st.sub_bg_box_color || '#000000'}
-                        onChange={v => patchEdit({ sub_bg_box_color: v })}
-                        presets={['#000000', '#1a1a1a', '#FFFFFF', '#FFD700', '#FF4444', '#0033FF']}
-                      />
-                      <Slider label="Độ mờ nền" value={st.sub_bg_box_opacity ?? 80} min={10} max={100} onChange={v => patchEdit({ sub_bg_box_opacity: v })} unit="%" />
-                    </>}
-                  </div>
-
-                  {/* Color pickers ?? only meaningful in karaoke modes (Word Pop / Highlight Line) */}
-                  {st.sub_style !== 'Normal' && <>
-                    <ColorPicker
-                      label="Đã nói (sáng)"
-                      value={st.sub_highlight_color || '#FFD700'}
-                      onChange={v => patchEdit({ sub_highlight_color: v })}
-                      presets={['#FFD700', '#FF6B35', '#00D4FF', '#FFFFFF', '#FF4444']}
-                    />
-                    <ColorPicker
-                      label="Chưa nói (mờ)"
-                      value={st.sub_dim_color || '#FFFFFF'}
-                      onChange={v => patchEdit({ sub_dim_color: v })}
-                      presets={['#FFFFFF', '#AAAAAA', '#888888', '#FFD700', '#00FF88']}
-                    />
-                  </>}
-
-                  {/* ?? Subtitle Delay ?? corrects Gemini early-bias or A/V drift */}
-                  <div className="mt-1.5 bg-gray-900/60 rounded-lg p-2 border border-gray-800/50">
-                    <div className="flex justify-between items-center mb-1">
-                      <span className="text-[8px] text-gray-400 font-medium flex items-center gap-1">
-                        ? Sub Delay
-                      </span>
-                      <span className={`text-[9px] font-bold tabular-nums px-1.5 py-0.5 rounded ${
-                        (st.sub_offset_ms || 0) < 0 ? 'text-blue-300 bg-blue-900/40' :
-                        (st.sub_offset_ms || 0) > 0 ? 'text-amber-300 bg-amber-900/40' :
-                        'text-gray-500 bg-gray-800/40'
-                      }`}>
-                        {(st.sub_offset_ms || 0) > 0 ? '+' : ''}{st.sub_offset_ms || 0} ms
-                      </span>
-                    </div>
-                    <input type="range" min={-3000} max={3000} step={50}
-                      value={st.sub_offset_ms || 0}
-                      onChange={e => patchEdit({ sub_offset_ms: Number(e.target.value) })}
-                      className="w-full h-1.5 accent-amber-400 cursor-pointer"
-                    />
-                    <div className="flex justify-between text-[7px] text-gray-700 mt-1">
-                      <span>-3s (sớm hơn)</span>
-                      <button onClick={() => patchEdit({ sub_offset_ms: 0 })}
-                        className="text-gray-600 hover:text-gray-400 text-[7px] transition">Reset</button>
-                      <span>+3s (trễ hơn)</span>
-                    </div>
-                  </div>
-
-                </>}
-              </Section>
-
-
-              {/* ── Title Prompt Customizer  ── */}
-              <Section title="Title Prompt" icon={<Sparkles className="w-3 h-3 text-amber-400" />}>
-                <p className="text-[8px] text-gray-600 leading-relaxed mb-2">
-                  Tự viết prompt cho Gemini tạo tiêu đ??. Biến dùng được:&nbsp;
-                  <span className="text-indigo-400 font-mono">&#123;description&#125;</span>,&nbsp;
-                  <span className="text-indigo-400 font-mono">&#123;highlight_reason&#125;</span>,&nbsp;
-                  <span className="text-indigo-400 font-mono">&#123;old_title&#125;</span>
-                </p>
-
-                {/* ── Textarea ── */}
-                <textarea
-                  value={titlePrompt}
-                  onChange={e => setTitlePrompt(e.target.value)}
-                  rows={7}
-                  placeholder={DEFAULT_PROMPT_HINT}
-                  className="w-full bg-[#0a0b12] border border-gray-800 rounded-lg p-2 text-[9px] font-mono text-gray-300 outline-none focus:border-indigo-500/60 resize-y leading-relaxed"
-                />
-
-                {/* ── Active prompt indicator ── */}
-                {config.title_prompt && (
-                  <p className="text-[8px] text-emerald-400 flex items-center gap-1 mt-1">
-                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 inline-block" />
-                    Custom prompt đang active
-                  </p>
-                )}
-
-                {/* ── Action buttons ── */}
-                <div className="flex gap-1 mt-1.5">
-                  <button onClick={applyTitlePrompt}
-                    className="flex-1 py-1.5 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg text-[8px] font-bold transition">
-                    ✅ Apply
-                  </button>
-                  <button onClick={() => { setTitlePrompt(''); post('/config', { title_prompt: null }); setConfig(p => ({ ...p, title_prompt: null })); }}
-                    className="px-2 py-1.5 bg-gray-800 hover:bg-gray-700 text-gray-400 rounded-lg text-[8px] transition" title="Xóa custom, dùng mặc định">
-                    Reset
-                  </button>
-                </div>
-
-                {/* ── Save as preset ── */}
-                <div className="flex gap-1 mt-2">
-                  <input
-                    value={savePresetName}
-                    onChange={e => setSavePresetName(e.target.value)}
-                    onKeyDown={e => e.key === 'Enter' && savePromptPreset()}
-                    placeholder="Tn preset"
-                    className="flex-1 bg-gray-900 border border-gray-800 rounded-lg px-2 py-1 text-[8px] text-gray-300 outline-none focus:border-amber-500/60"
-                  />
-                  <button onClick={savePromptPreset}
-                    className="px-2 py-1 bg-amber-700/70 hover:bg-amber-600/80 text-amber-200 rounded-lg text-[8px] font-bold transition">
-                    ? Save
-                  </button>
-                </div>
-
-                {/* ── Saved presets list ── */}
-                {savedPresets.length > 0 && (
-                  <div className="mt-2 space-y-1">
-                    <p className="text-[8px] text-gray-600 uppercase tracking-widest">Presets đã lưu</p>
-                    {savedPresets.map(name => (
-                      <div key={name} className="flex items-center gap-1">
-                        <button onClick={() => loadPromptPreset(name)}
-                          className="flex-1 text-left px-2 py-1 bg-gray-900 hover:bg-gray-800 border border-gray-800 rounded text-[8px] text-indigo-300 truncate transition">
-                          ? {name}
-                        </button>
-                        <button onClick={() => deletePromptPreset(name)}
-                          className="p-1 text-gray-700 hover:text-red-400 transition" title="Xa preset">
-                          <Trash2 className="w-2.5 h-2.5" />
-                        </button>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </Section>
-
-              <Section title="Export Settings" icon={<Settings className="w-3 h-3" />}>
-
-                <div className="flex gap-1.5 items-center">
-                  <input readOnly value={config.output_folder || 'Default'} onClick={() => openOutput()} className="flex-1 bg-gray-900 border border-gray-800 rounded-lg p-1.5 text-[9px] text-indigo-300 truncate cursor-pointer hover:border-indigo-500/50" title="Click to open folder in Windows Explorer" />
-                  <button onClick={() => openOutput()} className="p-1.5 bg-gray-800 hover:bg-gray-700 text-amber-400 rounded-lg shrink-0" title="Open Folder in Windows Explorer">
-                    <FolderOpen className="w-3.5 h-3.5" />
-                  </button>
-                  <button onClick={pickFolder} className="px-2.5 py-1.5 bg-indigo-600/80 hover:bg-indigo-600 text-white rounded-lg text-[9px] font-medium shrink-0" title="Change Folder">
-                    Browse…
-                  </button>
-                </div>
-                <div className="grid grid-cols-2 gap-1.5">
-                  {[['Resolution', 'export_resolution', [['1080x1920', '1080×1920'], ['720x1280', '720×1280'], ['540x960', '540×960']]],
-                    ['Encoder', 'export_encoder', (encoders.length ? encoders : ['libx264']).map(e => [e, {
-                      h264_nvenc: '🚀 NVIDIA H.264 (GPU)',
-                      hevc_nvenc: '🚀 NVIDIA HEVC (GPU)',
-                      h264_qsv:   '🚀 Intel QSV H.264 (GPU)',
-                      hevc_qsv:   '🚀 Intel QSV HEVC (GPU)',
-                      h264_amf:   '🚀 AMD AMF H.264 (GPU)',
-                      hevc_amf:   '🚀 AMD AMF HEVC (GPU)',
-                      h264_mf:    '🚀 Windows MF (GPU)',
-                      libx264:    '💻 CPU (libx264)',
-                      libx265:    '💻 CPU (libx265)',
-                    }[e] || e])],
-                    ['Preset', 'export_preset', [['ultrafast', 'ultrafast'], ['fast', 'fast'], ['medium', 'medium'], ['slow', 'slow']]],
-                  ].map(([label, key, opts]) => (
-                    <div key={key}>
-                      <label className="text-[8px] text-gray-600 block mb-0.5">{label}</label>
-                      <select value={config[key]} onChange={e => updateCfg({ [key]: e.target.value })}
-                        className="w-full bg-gray-900 border border-gray-800 rounded p-1 text-[9px] text-gray-200 outline-none">
-                        {opts.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
-                      </select>
-                    </div>
-                  ))}
-                  {/* Preset ?? GPU encoders use p1-p7 naming (shown as CPU names, mapped server-side) */}
-                  <div>
-                    <label className="text-[8px] text-gray-600 block mb-0.5">FPS</label>
-                    <select value={config.export_fps ?? ''} onChange={e => updateCfg({ export_fps: e.target.value ? parseInt(e.target.value) : null })}
-                      className="w-full bg-gray-900 border border-gray-800 rounded p-1 text-[9px] text-gray-200 outline-none">
-                      <option value="">Original</option><option value="30">30</option><option value="60">60</option>
-                    </select>
-                  </div>
-                </div>
-                <Slider label="CRF" value={config.export_crf} min={15} max={30} onChange={v => updateCfg({ export_crf: v })} />
-                <Slider label="Threads" value={config.export_threads} min={1} max={8} onChange={v => updateCfg({ export_threads: v })} />
-                <div className="pt-1.5 border-t border-gray-800/60 mt-1">
-                  <Toggle
-                    label="🧹 Dọn file tạm sau khi xuất (Auto-clean temp)"
-                    value={config.auto_clean_temp !== false}
-                    onChange={v => updateCfg({ auto_clean_temp: v })}
-                  />
-                </div>
-                <div className="pt-1.5 border-t border-gray-800/60 mt-1 flex items-center justify-between">
-                  <span className="text-[9px] text-gray-400">Tiền tố mã YouTube (Asset Code)</span>
-                  <input
-                    type="text"
-                    value={ytCodePrefix}
-                    onChange={e => handleUpdatePrefix(e.target.value)}
-                    placeholder="COP"
-                    maxLength={8}
-                    className="w-16 bg-gray-900 border border-gray-700 rounded px-1.5 py-0.5 text-center font-mono font-bold text-indigo-300 text-[10px] uppercase focus:outline-none focus:border-indigo-500"
-                    title="Tiền tố mã phân cảnh YouTube (VD: COP, VID, CAM...)"
-                  />
-                </div>
-              </Section>
-            </>}
-          </div>
-        </div>
-      );
-
+    // ── 3. Right Column: Property Inspector extracted to features/edit/InspectorSidebar.jsx ──
       // ── 2. Center Column: Live PIL preview & Viewport Stage ──
       const renderCenterCanvas = () => (
-        <div className="flex-1 flex flex-col items-center justify-start bg-[#07080b] gap-2 p-2.5 overflow-y-auto min-h-0">
+        <div className="flex-1 flex flex-col items-center justify-start bg-[#090b10] gap-2.5 p-3 overflow-y-auto min-h-0">
           {selEditIdx < 0
-            ? <div className="text-center text-slate-600 m-auto"><Film className="w-12 h-12 mx-auto mb-2 opacity-40 text-slate-500" /><p className="text-xs text-slate-400">← Chọn clip từ Hàng đợi bên trái để mở khung biên tập</p></div>
+            ? <div className="text-center text-slate-500 m-auto"><Film className="w-12 h-12 mx-auto mb-2 opacity-40 text-slate-500" /><p className="text-xs text-slate-400">← Chọn clip từ Hàng đợi bên trái để mở khung biên tập</p></div>
             : <>
-              <p className="text-[11px] text-slate-300 truncate max-w-sm font-medium shrink-0 tracking-tight">{currentEditItem?.title}</p>
+              <p className="text-xs text-slate-200 truncate max-w-sm font-medium shrink-0 tracking-tight">{currentEditItem?.title}</p>
 
-              {/* 📱 Facebook Reels Mobile UI Mockup Toggle Bar */}
-              <div className="w-full max-w-[324px] flex items-center justify-between gap-1.5 bg-gray-900/90 border border-gray-800/80 rounded-xl px-2.5 py-1.5 shadow shrink-0">
+              {/* 📱 Facebook Reels Mobile UI Mockup Toggle Bar — the Reels UI only exists for 9:16 */}
+              {FW === 1080 && FH === 1920 && (
+              <div className="w-full max-w-[324px] flex items-center justify-between gap-2 bg-[#12151f] border border-[#252b3d] rounded-xl px-2.5 py-1.5 shrink-0">
                 <button
                   type="button"
                   onClick={() => setFbMockupEnabled(v => !v)}
-                  className={`px-2 py-1 rounded-lg text-[8.5px] font-bold flex items-center gap-1 transition cursor-pointer ${
+                  className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold flex items-center gap-1.5 transition-colors cursor-pointer ${
                     fbMockupEnabled
-                      ? 'bg-blue-600 text-white shadow-[0_0_12px_rgba(37,99,235,0.6)]'
-                      : 'bg-gray-800 hover:bg-gray-700 text-gray-300'
+                      ? 'bg-indigo-600 text-white'
+                      : 'bg-[#181c29] hover:bg-[#22283a] text-slate-200 border border-[#252b3d]'
                   }`}
                   title="Bật/tắt khung giao diện Facebook Reels trên điện thoại để căn chữ chỉ thẳng vào nút Comment (không dính vào video xuất ra)"
                 >
-                  <span>📱 Khung UI Facebook: {fbMockupEnabled ? 'BẬT' : 'TẮT'}</span>
+                  <span>📱 Khung Facebook: {fbMockupEnabled ? 'BẬT' : 'TẮT'}</span>
                 </button>
 
                 {fbMockupEnabled && (
-                  <div className="flex items-center gap-1.5 flex-1 justify-end">
-                    <div className="flex rounded-md overflow-hidden border border-gray-700 text-[7.5px]">
+                  <div className="flex items-center gap-2 flex-1 justify-end">
+                    <div className="flex rounded-lg overflow-hidden border border-[#252b3d] text-[11px]">
                       <button
                         type="button"
                         onClick={() => setFbMockupMode('vector')}
-                        className={`px-1.5 py-0.5 font-semibold cursor-pointer ${
-                          fbMockupMode === 'vector' ? 'bg-indigo-600 text-white' : 'bg-gray-800 text-gray-400'
+                        className={`px-2 py-0.5 font-semibold cursor-pointer ${
+                          fbMockupMode === 'vector' ? 'bg-indigo-600 text-white' : 'bg-[#181c29] text-slate-300'
                         }`}
                         title="Khung UI Facebook sắc nét trong suốt"
                       >
@@ -5290,8 +3327,8 @@ const poll = async () => {
                       <button
                         type="button"
                         onClick={() => setFbMockupMode('image')}
-                        className={`px-1.5 py-0.5 font-semibold cursor-pointer ${
-                          fbMockupMode === 'image' ? 'bg-indigo-600 text-white' : 'bg-gray-800 text-gray-400'
+                        className={`px-2 py-0.5 font-semibold cursor-pointer ${
+                          fbMockupMode === 'image' ? 'bg-indigo-600 text-white' : 'bg-[#181c29] text-slate-300'
                         }`}
                         title="Đè ảnh chụp màn hình mẫu gốc của bạn"
                       >
@@ -5304,20 +3341,21 @@ const poll = async () => {
                       max={100}
                       value={fbMockupOpacity}
                       onChange={e => setFbMockupOpacity(Number(e.target.value))}
-                      className="w-12 accent-blue-500 h-1 bg-gray-700 rounded cursor-pointer"
+                      className="w-14"
                       title={`Độ mờ khung UI: ${fbMockupOpacity}%`}
                     />
                   </div>
                 )}
               </div>
+              )}
 
               {/* Preview canvas — pointerdown starts drag or blur drawing */}
               {/* Outer wrapper: overflow-hidden, shrink-0 ensures canvas is never squished by flexbox */}
               <div ref={canvasRef}
-                className={`relative shadow-[0_0_40px_rgba(0,0,0,0.85)] border border-[#23283a]/80 select-none overflow-hidden rounded-2xl shrink-0 ${
+                className={`relative shadow-[0_0_40px_rgba(0,0,0,0.85)] border border-[#252b3d] select-none overflow-hidden rounded-2xl shrink-0 ${
                   drawMode ? 'cursor-crosshair ring-2 ring-indigo-500/50' : 'cursor-ns-resize'
                 }`}
-                style={{ width: 324, height: 576 }}
+                style={{ width: SW, height: SH }}
                 onPointerDown={handleCanvasPointerDown}>
 
                 {/* Background clip layer — z-0 (outer div provides the overflow-hidden) */}
@@ -5327,10 +3365,10 @@ const poll = async () => {
                       className="absolute inset-0 w-full h-full object-cover"
                       style={{ userSelect: 'none', WebkitUserSelect: 'none', transition: 'opacity 0.12s ease' }} />
                   ) : !isPlaying && (
-                  <div className="absolute inset-0 bg-gray-950 flex items-center justify-center">
+                  <div className="absolute inset-0 bg-[#090b10] flex items-center justify-center">
                     {previewErr
-                      ? <div className="p-3 text-center"><AlertCircle className="w-6 h-6 text-red-500 mx-auto mb-1" /><p className="text-[9px] text-red-400">{previewErr}</p></div>
-                      : <RefreshCw className="w-5 h-5 text-gray-700 animate-spin" />}
+                      ? <div className="p-3 text-center"><AlertCircle className="w-6 h-6 text-red-400 mx-auto mb-1" /><p className="text-xs text-red-300">{previewErr}</p></div>
+                      : <RefreshCw className="w-5 h-5 text-slate-600 animate-spin" />}
                   </div>
                 )}
 
@@ -5341,10 +3379,10 @@ const poll = async () => {
                     composite video over the blur background without black bars from a <video> element. */}
                 <canvas
                   ref={videoCanvasRef}
-                  width={324}
-                  height={576}
+                  width={SW}
+                  height={SH}
                   className="absolute inset-0 w-full h-full"
-                  style={{ opacity: (isPlaying || videoLoaded) ? 1 : 0, pointerEvents: 'none' }}
+                  style={{ opacity: (isPlaying || videoLoaded) ? 1 : 0, pointerEvents: 'none', zIndex: 1 }}
                 />
 
                 {/* 🎞 Film Grain CSS overlay — approximates FFmpeg noise=alls=X filter.
@@ -5392,7 +3430,8 @@ const poll = async () => {
                   onSeeked={() => {
                     if (!isPlaying) paintFrame();
                   }}
-                  style={{ position: 'absolute', width: 1, height: 1, opacity: 0, pointerEvents: 'none' }}
+                  className="absolute inset-0 w-full h-full pointer-events-none"
+                  style={{ opacity: 0.001, zIndex: 0 }}
                 />
 
                 {/* Hidden <audio> — provides decoded custom audio for synchronized preview */}
@@ -5473,9 +3512,9 @@ const poll = async () => {
                         <div className="absolute inset-0 pointer-events-none z-25">
                           {/* Dimmed backdrop outside active crop */}
                           <div className="absolute left-0 right-0 top-0 bg-black/60 pointer-events-none" style={{ height: `${Math.max(0, cropY)}px` }} />
-                          <div className="absolute left-0 right-0 bottom-0 bg-black/60 pointer-events-none" style={{ height: `${Math.max(0, 576 - (cropY + cropH))}px` }} />
+                          <div className="absolute left-0 right-0 bottom-0 bg-black/60 pointer-events-none" style={{ height: `${Math.max(0, SH - (cropY + cropH))}px` }} />
                           <div className="absolute bg-black/60 pointer-events-none" style={{ top: `${cropY}px`, height: `${cropH}px`, left: 0, width: `${Math.max(0, cropX)}px` }} />
-                          <div className="absolute bg-black/60 pointer-events-none" style={{ top: `${cropY}px`, height: `${cropH}px`, right: 0, width: `${Math.max(0, 324 - (cropX + cropW))}px` }} />
+                          <div className="absolute bg-black/60 pointer-events-none" style={{ top: `${cropY}px`, height: `${cropH}px`, right: 0, width: `${Math.max(0, SW - (cropX + cropW))}px` }} />
 
                           {/* Uncropped full footage outline (reference dashed frame) */}
                           <div
@@ -5586,10 +3625,10 @@ const poll = async () => {
 
                 {/* ???? CapCut-Style Interactive Text Box (Dashed Border + 4 Corner Handles + Rotate Handle + Double Click Edit) ???? */}
                 {currentEditItem?.title && (() => {
-                  const yPct = Math.max(0, Math.min(100, ((editState?.text_y ?? 60) / 1920) * 100));
+                  const yPct = Math.max(0, Math.min(100, ((editState?.text_y ?? 60) / FH) * 100));
                   const textX = (editState?.text_x || 0) * (324 / 1080);
                   const wrapPct = Math.max(0.3, Math.min(1.0, editState?.title_wrap_pct ?? 1.0));
-                  const fullContainerW = 324 - 16; // ── 308px ────────────────────────────────────────────────────────
+                  const fullContainerW = SW - 16; // ── 308px ────────────────────────────────────────────────────────
   // (mx-2 = 8px margin each side on 324px canvas)
                   const boxW = fullContainerW * wrapPct;
                   const scale = 324 / 1080;
@@ -5759,7 +3798,7 @@ const poll = async () => {
 
 
                         const wrapPct = Math.max(0.3, Math.min(1.0, editState?.title_wrap_pct ?? 1.0));
-                        const fullContainerW = 1080 - 2 * 26.67;
+                        const fullContainerW = FW - 2 * 26.67;
                         const boxW1080 = fullContainerW * wrapPct;
                         const fontSize1080 = editState?.font_size || 52;
                         const isBubbleMode = (boxMode === 'capcut' || boxMode === 'badges');
@@ -5885,7 +3924,7 @@ const poll = async () => {
                   const subStyle = editState?.sub_style || 'Normal';
                   const marginPx = editState?.sub_margin_v || 200;
                   const subXPx   = editState?.sub_x || 0;
-                  const bottomPct = Math.max(2, Math.min(80, (marginPx / 1920) * 100));
+                  const bottomPct = Math.max(2, Math.min(80, (marginPx / FH) * 100));
                   const subX = Math.round(subXPx * (324 / 1080));
                   const fontSize = Math.max(9, Math.round((editState?.sub_font_size || 36) * (324 / 1080)));
                   const highlightColor = editState?.sub_highlight_color || '#FFD700';
@@ -5988,11 +4027,11 @@ const boxStyle = bgBoxEnabled ? {
                       {/* Subtitle Handles and Mini Toolbar when selected */}
                       {isSubSelected && (
                         <>
-                          <div className="absolute -top-7 left-1/2 -translate-x-1/2 flex items-center gap-1.5 bg-gray-950/95 border border-emerald-500/60 text-emerald-300 text-[8px] font-bold px-2 py-0.5 rounded-full shadow-lg whitespace-nowrap z-50 pointer-events-auto">
+                          <div className="absolute -top-7 left-1/2 -translate-x-1/2 flex items-center gap-1.5 bg-[#0e1017]/95 border border-emerald-500/50 text-emerald-300 text-[11px] font-semibold px-2.5 py-0.5 rounded-full shadow-lg whitespace-nowrap z-50 pointer-events-auto tabular-nums">
                             <span className="flex items-center gap-1">💬 Phụ đề</span>
-                            <span className="text-gray-500">•</span>
+                            <span className="text-slate-500">•</span>
                             <span>Cỡ: {editState?.sub_font_size || 36}px</span>
-                            <span className="text-gray-500">•</span>
+                            <span className="text-slate-500">•</span>
                             <span>Y: {editState?.sub_margin_v || 200}px</span>
                             {(editState?.sub_x || 0) !== 0 && (
                               <>
@@ -6140,16 +4179,16 @@ bgBoxEnabled ? (
                       {topVal > 0 && (
                         <div className="absolute border-b border-dashed border-cyan-400/80 pointer-events-none flex justify-end px-1 z-20"
                           style={{ left: `${fgX}px`, top: `${lineTopY}px`, width: `${fgW}px` }}>
-                          <span className="text-[7px] bg-cyan-950/90 text-cyan-300 px-1 rounded -mt-2.5 font-bold shadow">
-                            Top Mask {(topVal * 100).toFixed(0)}%
+                          <span className="text-[11px] bg-cyan-950/90 text-cyan-200 px-1.5 py-0.5 rounded -mt-3 font-semibold shadow tabular-nums">
+                            Top {(topVal * 100).toFixed(0)}%
                           </span>
                         </div>
                       )}
                       {botVal > 0 && (
                         <div className="absolute border-t border-dashed border-cyan-400/80 pointer-events-none flex justify-end px-1 z-20"
                           style={{ left: `${fgX}px`, top: `${lineBotY}px`, width: `${fgW}px` }}>
-                          <span className="text-[7px] bg-cyan-950/90 text-cyan-300 px-1 rounded -mb-2.5 font-bold shadow">
-                            Bottom Mask {(botVal * 100).toFixed(0)}%
+                          <span className="text-[11px] bg-cyan-950/90 text-cyan-200 px-1.5 py-0.5 rounded -mb-3 font-semibold shadow tabular-nums">
+                            Bottom {(botVal * 100).toFixed(0)}%
                           </span>
                         </div>
                       )}
@@ -6157,21 +4196,20 @@ bgBoxEnabled ? (
                   );
                 })()}
 
-                {/* ???? Multitrack Overlay Layers (Interactive Drag, Resize, Rotate & BiRefNet Cutout Preview) ???? */}
+                {/* Multitrack Overlay Layers (Interactive Drag, Resize, Rotate & BiRefNet Cutout Preview) */}
                 {(editState?.overlays || []).map((ovl, idx) => {
                   if (ovl.enabled === false) return null;
-                  const left = (ovl.x / 1080) * 100;
-                  const top = (ovl.y / 1920) * 100;
-                  const width = (ovl.w / 1080) * 100;
-                  const height = (ovl.h / 1920) * 100;
+                  const left = (ovl.x / FW) * 100;
+                  const top = (ovl.y / FH) * 100;
+                  const width = (ovl.w / FW) * 100;
+                  const height = (ovl.h / FH) * 100;
                   const opacity = (ovl.opacity ?? 100) / 100;
                   const rotation = ovl.rotation ?? 0;
                   const isSelected = selOverlayIdx === idx;
                   const isImg = ovl.type !== 'video';
                   const assetUrl = toAssetUrl(ovl.remove_bg && ovl.remove_bg_url ? ovl.remove_bg_url : ovl.url);
 
-  // ── Check timeline visibility ──
-const stTime = ovl.start_time ?? 0;
+                  const stTime = ovl.start_time ?? 0;
                   const endTime = ovl.end_time ?? 0;
                   const hasTime = stTime > 0 || endTime > 0;
                   const isVisible = !hasTime || (currentTime >= stTime && (endTime > 0 ? currentTime <= endTime : true));
@@ -6202,15 +4240,15 @@ const stTime = ovl.start_time ?? 0;
                         transform: `rotate(${rotation}deg)`,
                         transformOrigin: 'center center',
                       }}>
-                      {/* ── Inactive timeline indicator badge when selected ── */}
+                      {/* Inactive timeline indicator badge when selected */}
                       {!isVisible && isSelected && (
-                        <div className="absolute -top-4 inset-x-0 flex justify-center pointer-events-none z-50">
-                          <span className="bg-amber-950/95 text-amber-300 border border-amber-500/60 text-[6px] font-bold px-1 py-0.2 rounded shadow whitespace-nowrap">
-                            ?? Ẩn tại {currentTime.toFixed(1)}s (Chỉ hiện {stTime.toFixed(0)}s - {endTime > 0 ? endTime.toFixed(0) + 's' : 'Hết'})
+                        <div className="absolute -top-5 inset-x-0 flex justify-center pointer-events-none z-50">
+                          <span className="bg-amber-950/95 text-amber-200 border border-amber-500/60 text-[11px] font-semibold px-1.5 py-0.5 rounded shadow whitespace-nowrap tabular-nums">
+                            ⏱ Ẩn tại {currentTime.toFixed(1)}s ({stTime.toFixed(0)}s–{endTime > 0 ? endTime.toFixed(0) + 's' : 'Hết'})
                           </span>
                         </div>
                       )}
-                      {/* ── Asset Media Element ── */}
+                      {/* Asset Media Element */}
                       {isImg ? (
                         <img
                           src={assetUrl}
@@ -6233,7 +4271,6 @@ const stTime = ovl.start_time ?? 0;
                       {/* Selection Handles (Top Rotate Handle + 4 Corner Resize Handles) */}
                       {isSelected && (
                         <>
-                          {/* ── Rotate Handle ── */}
                           <div
                             className="absolute -top-6 left-1/2 -translate-x-1/2 flex flex-col items-center pointer-events-auto z-40 cursor-grab active:cursor-grabbing"
                             data-handle="rotate"
@@ -6245,7 +4282,6 @@ const stTime = ovl.start_time ?? 0;
                             <div className="w-0.5 h-1.5 bg-pink-400/80" />
                           </div>
 
-                          {/* ── 4 Corner Resize Handles ── */}
                           <div
                             className="absolute -top-1.5 -left-1.5 w-3 h-3 rounded-full bg-white border-2 border-pink-500 shadow cursor-nwse-resize hover:scale-125 transition-transform z-40"
                             data-handle="resize-tl"
@@ -6272,7 +4308,7 @@ const stTime = ovl.start_time ?? 0;
                   );
                 })}
 
-                {/* ── Active Blur Box Draw Rectangle  ── */}
+                {/* Active Blur Box Draw Rectangle */}
                 {drawMode && drawStart && drawCurrent && (() => {
                   const minX = Math.min(drawStart.x, drawCurrent.x);
                   const minY = Math.min(drawStart.y, drawCurrent.y);
@@ -6281,21 +4317,20 @@ const stTime = ovl.start_time ?? 0;
                   return (
                     <div className="absolute border-2 border-dashed border-yellow-300 bg-yellow-400/20 z-40 pointer-events-none"
                       style={{ left: `${minX}px`, top: `${minY}px`, width: `${w}px`, height: `${h}px` }}>
-                      <span className="text-[7px] bg-yellow-400 text-black font-bold px-1 rounded shadow">Drawing Blur Box</span>
+                      <span className="text-[11px] bg-yellow-400 text-slate-950 font-bold px-1.5 py-0.5 rounded shadow">Vẽ vùng làm mờ</span>
                     </div>
                   );
                 })()}
 
-                {/* ── Existing Blur Boxes overlays (Interactive Drag to Move & 4-Corner Resize) ── */}
+                {/* Existing Blur Boxes overlays */}
                 {(editState?.blur_boxes || []).map((b, idx) => {
                   const { fgX, fgY, fgW, fgH } = videoFrameRef.current;
                   const boxStyle = b.video_rel
                     ? { left: `${fgX + b.x * fgW}px`, top: `${fgY + b.y * fgH}px`, width: `${b.w * fgW}px`, height: `${b.h * fgH}px` }
-                    : { left: `${(b.x / 1080) * 100}%`, top: `${(b.y / 1920) * 100}%`, width: `${(b.w / 1080) * 100}%`, height: `${(b.h / 1920) * 100}%` };
+                    : { left: `${(b.x / FW) * 100}%`, top: `${(b.y / FH) * 100}%`, width: `${(b.w / FW) * 100}%`, height: `${(b.h / FH) * 100}%` };
                   const isSelected = selBlurBoxIdx === idx;
                   const modeIcon = b.mode === 'delogo' ? '🔍' : b.mode === 'inpaint' ? '🧹' : '🫧';
 
-                  // ── Timed box activity check relative to currentTime ──
                   const stTime = b.start_time ?? 0;
                   const endTime = b.end_time ?? 0;
                   const hasTime = stTime > 0 || endTime > 0;
@@ -6307,7 +4342,7 @@ const stTime = ovl.start_time ?? 0;
                         selectAndFocusLayer('blur_box', idx);
                         startBlurBoxMove(e, idx);
                       }}
-                      className={`blur-box-item absolute border-2 rounded-sm select-none pointer-events-auto flex items-start justify-between p-0.5 cursor-move transition-all ${
+                      className={`blur-box-item absolute border-2 rounded-sm select-none pointer-events-auto flex items-start justify-between p-0.5 cursor-move transition-[border-color,opacity] ${
                         isSelected
                           ? 'border-yellow-400/90 bg-transparent z-30 shadow-lg ring-1 ring-yellow-400/40 opacity-100'
                           : isActive
@@ -6315,19 +4350,18 @@ const stTime = ovl.start_time ?? 0;
                             : 'border-gray-500/30 bg-transparent z-10 opacity-20 hover:opacity-60'
                       }`}
                       style={boxStyle}>
-                      
-                      <span className="text-[7px] font-bold bg-black/80 text-cyan-300 px-1 rounded leading-none flex items-center gap-0.5">
+
+                      <span className="text-[11px] font-bold bg-black/80 text-cyan-300 px-1 py-0.5 rounded leading-none flex items-center gap-0.5 tabular-nums">
                         {modeIcon} #{idx + 1}
-                        {hasTime && <span className={isActive ? "text-amber-400 font-bold" : "text-gray-500"}>⏱{stTime.toFixed(1)}s-{endTime.toFixed(1)}s</span>}
+                        {hasTime && <span className={isActive ? "text-amber-300 font-bold" : "text-slate-400"}>⏱{stTime.toFixed(1)}s–{endTime.toFixed(1)}s</span>}
                       </span>
-                      
+
                       <button onClick={(e) => {
                         e.stopPropagation();
                         patchEdit({ blur_boxes: (editState?.blur_boxes || []).filter((_, i) => i !== idx) });
                         if (selBlurBoxIdx === idx) setSelBlurBoxIdx(-1);
-                      }} className="text-[8px] font-bold text-white bg-red-600/90 hover:bg-red-600 rounded-full w-3.5 h-3.5 flex items-center justify-center leading-none">×</button>
+                      }} className="text-[11px] font-bold text-white bg-red-600/90 hover:bg-red-600 rounded-full w-4 h-4 flex items-center justify-center leading-none">×</button>
 
-                      {/* ── 4 Corner Resize Handles when selected ── */}
                       {isSelected && (
                         <>
                           <div className="absolute -top-1.5 -left-1.5 w-3 h-3 rounded-full bg-yellow-300 border-2 border-black shadow cursor-nwse-resize hover:scale-125 transition-transform z-40"
@@ -6348,7 +4382,6 @@ const stTime = ovl.start_time ?? 0;
                   );
                 })}
 
-                {/* ✨ Freeform CapCut Custom Text & Emoji Layers on 9:16 Stage */}
                 <CustomTextStageLayer
                   customTexts={editState?.custom_texts || []}
                   selectedLayer={selectedLayer}
@@ -6357,23 +4390,23 @@ const stTime = ovl.start_time ?? 0;
                   canvasRef={canvasRef}
                   onSelectLayer={selectAndFocusLayer}
                   onUpdateCustomTexts={updateCustomTexts}
+                  frame={editState.frame}
                 />
 
-                {/* 📱 Facebook Reels Mobile UI Mockup Overlay (Preview-only, never exported) */}
                 <FacebookReelsMockup
-                  enabled={fbMockupEnabled}
+                  enabled={fbMockupEnabled && FW === 1080 && FH === 1920}
                   mode={fbMockupMode}
                   opacity={fbMockupOpacity}
                 />
 
                 <div className="absolute bottom-2 inset-x-0 text-center pointer-events-none z-10">
-                  <span className="bg-black/60 px-2 py-0.5 rounded-full text-[8px] text-gray-500">
-                    {drawMode ? '✏️ Click & Drag on preview to draw blur box' : '↕ Drag to move title'}
+                  <span className="bg-black/70 px-2.5 py-0.5 rounded-full text-[11px] text-slate-300">
+                    {drawMode ? '✏️ Kéo thả trên khung để vẽ vùng làm mờ' : '↕ Kéo thả để di chuyển tiêu đề'}
                   </span>
                 </div>
 
-                {/* F6: Frame border — z-50, renders on TOP of all content (clips visual overflow) */}
-                <div className="absolute inset-0 rounded-2xl border border-gray-700/70 pointer-events-none z-50" />
+                {/* F6: Frame border */}
+                <div className="absolute inset-0 rounded-2xl border border-[#252b3d] pointer-events-none z-50" />
               </div>
 
               {/* CapCut-Style Media Control Bar & Multitrack Timeline */}
@@ -6390,23 +4423,21 @@ const stTime = ovl.start_time ?? 0;
                   : Math.max(0, caRawDur - caTrimStart);
                 const effectiveAudioEnd = editState?.custom_audio_path ? (caOffset + caTrimDur) : 0;
 
-                // timelineScaleDur: The fixed visual time ruler across all tracks.
-                // Must be based on origVidDur (not effectiveVideoDur) so trimming the video visibly shrinks the bar!
                 const timelineScaleDur = Math.max(origVidDur, effectiveAudioEnd, 1);
-
-                // masterTimelineDur: The actual playback duration of the current project.
                 const masterTimelineDur = Math.max(effectiveVideoDur, effectiveAudioEnd, 1);
                 const isAudioExtending = effectiveAudioEnd > effectiveVideoDur;
 
                 return (
                   <>
-                    <div className="w-full max-w-[324px] bg-gray-900/90 border border-gray-800/80 rounded-xl p-2 flex items-center gap-2 shadow-lg shrink-0">
+                    <div className="w-full max-w-[324px] bg-[#12151f] border border-[#252b3d] rounded-xl p-2 flex items-center gap-2 shrink-0">
                       <button
+                        type="button"
                         onClick={() => setIsPlaying(!isPlaying)}
-                        className={`p-1.5 rounded-lg transition shadow flex items-center justify-center shrink-0 ${
-                          isPlaying ? 'bg-amber-600 hover:bg-amber-500 text-white' : 'bg-indigo-600 hover:bg-indigo-500 text-white'
+                        className={`p-1.5 rounded-lg transition-colors flex items-center justify-center shrink-0 ${
+                          isPlaying ? 'bg-amber-500 hover:bg-amber-400 text-slate-950' : 'bg-indigo-600 hover:bg-indigo-500 text-white'
                         }`}
-                        title={isPlaying ? 'Tạm dừng (Space)' : 'Phát (Space)'}>
+                        title={isPlaying ? 'Tạm dừng (Space)' : 'Phát (Space)'}
+                      >
                         {isPlaying ? <Square className="w-3.5 h-3.5 fill-current" /> : <Film className="w-3.5 h-3.5 fill-current" />}
                       </button>
 
@@ -6423,89 +4454,89 @@ const stTime = ovl.start_time ?? 0;
                             videoRef.current.currentTime = Math.min(t, effectiveVideoDur);
                           }
                         }}
-                        className="flex-1 accent-indigo-500 h-1.5 bg-gray-800 rounded cursor-pointer"
+                        className="flex-1"
                       />
 
-                      <span className="text-[9px] font-mono text-indigo-300 shrink-0 min-w-[70px] text-right">
+                      <span className="text-[11px] font-mono text-indigo-300 shrink-0 min-w-[78px] text-right tabular-nums">
                         {currentTime.toFixed(1)}s / {masterTimelineDur.toFixed(1)}s
                       </span>
                     </div>
 
-                    {/* ── CapCut-Style Multitrack Timeline Tracks ── */}
+                    {/* CapCut-Style Multitrack Timeline Tracks */}
                     {Boolean(currentEditItem) && (
-                      <div className="w-full max-w-[324px] bg-[#0c0d16] border border-gray-800/80 rounded-xl p-2.5 space-y-2 shadow-xl shrink-0 select-none">
-                        {/* Header: Title & Total Info */}
-                        <div className="flex items-center justify-between px-0.5 pb-1 border-b border-gray-800/60">
+                      <div className="w-full max-w-[324px] bg-[#12151f] border border-[#252b3d] rounded-xl p-2.5 space-y-2 shrink-0 select-none">
+                        <div className="flex items-center justify-between px-0.5 pb-1.5 border-b border-[#252b3d]">
                           <div className="flex items-center gap-1.5">
-                            <Layers className="w-3 h-3 text-pink-400" />
-                            <span className="text-[9px] font-bold text-gray-300 tracking-wide uppercase">Timeline CapCut</span>
+                            <Layers className="w-3.5 h-3.5 text-pink-400" />
+                            <span className="text-[11px] font-bold text-slate-200 tracking-wide uppercase">Timeline CapCut</span>
                           </div>
-                          <div className="flex items-center gap-1 text-[8px] font-mono">
+                          <div className="flex items-center gap-1 text-[11px] font-mono tabular-nums">
                             {isAudioExtending ? (
-                              <span className="text-emerald-400 font-semibold bg-emerald-950/60 border border-emerald-800/60 px-1 py-0.5 rounded" title="Audio dài hơn video, phần cuối tự động bù màn đen">
-                                ⏱️ {masterTimelineDur.toFixed(1)}s (Hình {effectiveVideoDur.toFixed(1)}s + Đen {(effectiveAudioEnd - effectiveVideoDur).toFixed(1)}s)
+                              <span className="text-emerald-300 font-semibold bg-emerald-500/15 border border-emerald-500/35 px-1.5 py-0.5 rounded" title="Audio dài hơn video, phần cuối tự động bù màn đen">
+                                {masterTimelineDur.toFixed(1)}s (+{(effectiveAudioEnd - effectiveVideoDur).toFixed(1)}s đen)
                               </span>
                             ) : (
-                              <span className="text-gray-400">
-                                ⏱️ Tổng: <strong className="text-indigo-300">{masterTimelineDur.toFixed(1)}s</strong>
+                              <span className="text-slate-300">
+                                Tổng: <strong className="text-indigo-300">{masterTimelineDur.toFixed(1)}s</strong>
                               </span>
                             )}
                           </div>
                         </div>
 
-                        {/* Tracks Area (Video + Audio + Overlays) */}
                         <div className="space-y-1.5 relative">
-                          {/* Master Playhead Line across all tracks */}
                           <div
-                            className="absolute top-0 bottom-0 w-0.5 bg-cyan-400 pointer-events-none z-30 shadow-[0_0_8px_rgba(34,211,238,0.8)]"
+                            className="absolute top-0 bottom-0 w-0.5 bg-cyan-400 pointer-events-none z-30"
                             style={{ left: `${Math.max(0, Math.min(100, (currentTime / timelineScaleDur) * 100))}%` }}>
                             <div className="w-2 h-2 bg-cyan-400 rotate-45 -ml-[3px] -mt-1 rounded-[1px]" />
                           </div>
 
-                          {/* ── Track 1: Video chính (Indigo Track with Right Trim Handle) ── */}
+                          {/* Track 1: Video chính */}
                           <div
                             onClick={() => selectAndFocusLayer('video')}
-                            className={`group rounded-lg bg-gray-950/80 p-1 space-y-0.5 cursor-pointer transition ${
+                            className={`group rounded-lg bg-[#181c29] p-1.5 space-y-1 cursor-pointer transition-colors ${
                               selectedLayer?.type === 'video'
-                                ? 'border-2 border-indigo-400 ring-1 ring-indigo-500/40 shadow-lg'
-                                : 'border border-indigo-900/50 hover:border-indigo-600'
-                            }`}>
-                            <div className="flex items-center justify-between text-[7px] px-0.5 text-gray-400">
-                              <span className="flex items-center gap-1 font-bold text-indigo-300">
-                                <Film className="w-2.5 h-2.5 text-indigo-400" /> Video chính
+                                ? 'border-2 border-indigo-500'
+                                : 'border border-[#252b3d] hover:border-indigo-500/50'
+                            }`}
+                          >
+                            <div className="flex items-center justify-between text-[11px] px-0.5 text-slate-300">
+                              <span className="flex items-center gap-1 font-semibold text-indigo-300 tabular-nums">
+                                <Film className="w-3 h-3 text-indigo-400" />
+                                <span>Video chính</span>
                                 {editState?.video_trim_dur > 0 && (
-                                  <span className="text-amber-400 font-normal">({effectiveVideoDur.toFixed(1)}s / gốc {origVidDur.toFixed(1)}s)</span>
+                                  <span className="text-amber-300 font-normal">({effectiveVideoDur.toFixed(1)}s)</span>
                                 )}
                               </span>
                               {editState?.video_trim_dur > 0 && (
                                 <button
+                                  type="button"
                                   onClick={() => patchEdit({ video_trim_dur: 0 })}
-                                  className="text-amber-400 hover:text-amber-200 underline text-[7px]"
-                                  title="Khôi phục độ dài video gốc">
-                                  ↺ Khôi phục gốc
+                                  className="text-amber-300 hover:text-amber-200 underline text-[11px]"
+                                  title="Khôi phục độ dài video gốc"
+                                >
+                                  ↺ Khôi phục
                                 </button>
                               )}
                             </div>
 
-                            {/* Video Track Bar Container */}
                             <div
-                              className="relative h-6 bg-black/90 rounded border border-indigo-950/90 overflow-hidden cursor-pointer"
+                              className="relative h-7 bg-[#090b10] rounded-md border border-[#252b3d] overflow-hidden cursor-pointer"
                               onClick={(e) => {
                                 const rect = e.currentTarget.getBoundingClientRect();
                                 const clickX = e.clientX - rect.left;
                                 const newT = Math.max(0, Math.min(masterTimelineDur, (clickX / rect.width) * timelineScaleDur));
                                 setCurrentTime(newT);
                                 if (videoRef.current) videoRef.current.currentTime = Math.min(newT, effectiveVideoDur);
-                              }}>
-                              {/* Video Active Clip Block */}
+                              }}
+                            >
                               <div
-                                className="absolute top-0 bottom-0 left-0 rounded-l flex items-center bg-gradient-to-r from-indigo-700 via-indigo-600 to-purple-600 border border-indigo-400/60 shadow-md"
-                                style={{ width: `${Math.max(2, (effectiveVideoDur / timelineScaleDur) * 100)}%` }}>
-                                <span className="truncate px-1.5 text-[7px] font-bold text-white flex items-center gap-1 select-none pointer-events-none flex-1">
+                                className="absolute top-0 bottom-0 left-0 rounded-l flex items-center bg-indigo-600/85 border border-indigo-400/60"
+                                style={{ width: `${Math.max(2, (effectiveVideoDur / timelineScaleDur) * 100)}%` }}
+                              >
+                                <span className="truncate px-2 text-[11px] font-semibold text-white flex items-center gap-1 select-none pointer-events-none flex-1 tabular-nums">
                                   🎬 {effectiveVideoDur.toFixed(1)}s
                                 </span>
 
-                                {/* Video Right Trim Handle (Kéo thu gọn đuôi Video) */}
                                 <div
                                   onPointerDown={(e) => {
                                     e.stopPropagation();
@@ -6519,7 +4550,7 @@ const stTime = ovl.start_time ?? 0;
                                       const targetSec = (mouseX / rect.width) * scaleDur;
                                       let newDur = Math.max(0.5, Math.min(origVidDur, targetSec));
                                       if (newDur >= origVidDur - 0.2) {
-                                        newDur = 0; // Snap to full original video
+                                        newDur = 0;
                                       } else {
                                         newDur = parseFloat(newDur.toFixed(2));
                                       }
@@ -6532,74 +4563,69 @@ const stTime = ovl.start_time ?? 0;
                                     window.addEventListener('pointermove', onMove);
                                     window.addEventListener('pointerup', onUp);
                                   }}
-                                  className="w-3 h-full bg-white/20 hover:bg-white/50 active:bg-white text-indigo-950 rounded-r flex items-center justify-center cursor-ew-resize select-none shrink-0 transition"
-                                  title="Kéo sang trái để thu gọn video, kéo sang phải để kéo dài">
-                                  <div className="w-0.5 h-2.5 bg-white/90 rounded-full" />
+                                  className="w-3 h-full bg-white/25 hover:bg-white/50 active:bg-white rounded-r flex items-center justify-center cursor-ew-resize select-none shrink-0 transition-colors"
+                                  title="Kéo sang trái để thu gọn video, kéo sang phải để kéo dài"
+                                >
+                                  <div className="w-0.5 h-3 bg-white/90 rounded-full" />
                                 </div>
                               </div>
 
-                              {/* Black Screen padding indicator if audio extends */}
                               {isAudioExtending && (
                                 <div
-                                  className="absolute top-0 bottom-0 bg-black/90 border-l border-dashed border-gray-700 flex items-center justify-center text-[6.5px] text-gray-400 font-mono select-none pointer-events-none overflow-hidden"
+                                  className="absolute top-0 bottom-0 bg-black/90 border-l border-dashed border-slate-600 flex items-center justify-center text-[11px] text-slate-300 font-mono select-none pointer-events-none overflow-hidden tabular-nums"
                                   style={{
                                     left: `${(effectiveVideoDur / timelineScaleDur) * 100}%`,
                                     width: `${((effectiveAudioEnd - effectiveVideoDur) / timelineScaleDur) * 100}%`,
-                                  }}>
-                                  ⬛ Màn đen (+{(effectiveAudioEnd - effectiveVideoDur).toFixed(1)}s)
+                                  }}
+                                >
+                                  +{(effectiveAudioEnd - effectiveVideoDur).toFixed(1)}s đen
                                 </div>
                               )}
                             </div>
                           </div>
 
-                          {/* ── Track 2: Âm thanh lồng ghép (Emerald Track with Left & Right Trim Handles) ── */}
+                          {/* Track 2: Âm thanh lồng ghép */}
                           {editState?.custom_audio_path ? (
-                            <div className="group rounded-lg bg-gray-950/80 border border-emerald-900/50 p-1 space-y-0.5">
-                              <div className="flex items-center justify-between text-[7px] px-0.5 text-gray-400">
-                                <span className="flex items-center gap-1 font-bold text-emerald-300">
-                                  <Volume2 className="w-2.5 h-2.5 text-emerald-400" /> Audio: {editState.custom_audio_name || 'Lồng ngoài'}
-                                  <span className="text-emerald-500 font-normal">({caTrimDur.toFixed(1)}s{caOffset > 0 ? ` @ +${caOffset.toFixed(1)}s` : ''})</span>
+                            <div className="group rounded-lg bg-[#181c29] border border-emerald-500/35 p-1.5 space-y-1">
+                              <div className="flex items-center justify-between text-[11px] px-0.5 text-slate-300">
+                                <span className="flex items-center gap-1 font-semibold text-emerald-300 truncate tabular-nums">
+                                  <Volume2 className="w-3 h-3 text-emerald-400 shrink-0" />
+                                  <span className="truncate">{editState.custom_audio_name || 'Audio ngoài'}</span>
+                                  <span className="text-emerald-400 font-normal shrink-0">({caTrimDur.toFixed(1)}s{caOffset > 0 ? ` @ +${caOffset.toFixed(1)}s` : ''})</span>
                                 </span>
-                                <div className="flex items-center gap-1.5">
+                                <div className="flex items-center gap-2 shrink-0">
                                   {(caTrimStart > 0 || (editState?.custom_audio_trim_dur > 0 && editState.custom_audio_trim_dur < caRawDur) || caOffset !== 0) && (
                                     <button
+                                      type="button"
                                       onClick={() => patchEdit({ custom_audio_trim_start: 0, custom_audio_trim_dur: caRawDur, custom_audio_offset: 0 })}
-                                      className="text-amber-400 hover:text-amber-200 underline text-[7px]"
-                                      title="Khôi phục âm thanh gốc">
-                                      ↺ Đặt lại
+                                      className="text-amber-300 hover:text-amber-200 underline text-[11px]"
+                                      title="Khôi phục âm thanh gốc"
+                                    >
+                                      ↺
                                     </button>
                                   )}
-                                  <button
-                                    onClick={() => audioFileInputRef.current?.click()}
-                                    className="text-gray-400 hover:text-gray-200 text-[7px]">
-                                    Đổi
-                                  </button>
-                                  <button
-                                    onClick={() => patchEdit({ custom_audio_path: '', custom_audio_name: '', custom_audio_url: '', custom_audio_dur: 0, orig_volume: 100 })}
-                                    className="text-red-400 hover:text-red-300 text-[7px]">
-                                    Xóa
-                                  </button>
+                                  <button type="button" onClick={() => audioFileInputRef.current?.click()} className="text-slate-300 hover:text-white text-[11px]">Đổi</button>
+                                  <button type="button" onClick={() => patchEdit({ custom_audio_path: '', custom_audio_name: '', custom_audio_url: '', custom_audio_dur: 0, orig_volume: 100 })} className="text-red-400 hover:text-red-300 text-[11px]">Xóa</button>
                                 </div>
                               </div>
 
-                              {/* Audio Track Bar Container */}
                               <div
-                                className="relative h-6 bg-black/90 rounded border border-emerald-950/90 overflow-hidden cursor-pointer"
+                                className="relative h-7 bg-[#090b10] rounded-md border border-emerald-500/30 overflow-hidden cursor-pointer"
                                 onClick={(e) => {
                                   const rect = e.currentTarget.getBoundingClientRect();
                                   const clickX = e.clientX - rect.left;
                                   const newT = Math.max(0, Math.min(masterTimelineDur, (clickX / rect.width) * timelineScaleDur));
                                   setCurrentTime(newT);
                                   if (videoRef.current) videoRef.current.currentTime = Math.min(newT, effectiveVideoDur);
-                                }}>
-                                {/* Audio Clip Block */}
+                                }}
+                              >
                                 <div
-                                  className="absolute top-0 bottom-0 rounded flex items-center bg-gradient-to-r from-emerald-600 via-teal-600 to-emerald-700 border border-emerald-400/60 shadow-md"
+                                  className="absolute top-0 bottom-0 rounded flex items-center bg-emerald-600/85 border border-emerald-400/60"
                                   style={{
                                     left: `${(Math.max(0, caOffset) / timelineScaleDur) * 100}%`,
                                     width: `${Math.max(2, (caTrimDur / timelineScaleDur) * 100)}%`,
-                                  }}>
-                                  {/* Left Trim Handle (Trim In - Kéo thu gọn đầu audio) */}
+                                  }}
+                                >
                                   <div
                                     onPointerDown={(e) => {
                                       e.stopPropagation();
@@ -6636,12 +4662,12 @@ const stTime = ovl.start_time ?? 0;
                                       window.addEventListener('pointermove', onMove);
                                       window.addEventListener('pointerup', onUp);
                                     }}
-                                    className="w-3 h-full bg-white/20 hover:bg-white/50 active:bg-white text-emerald-950 rounded-l flex items-center justify-center cursor-ew-resize select-none shrink-0 transition"
-                                    title="Kéo sang phải để cắt bỏ đoạn đầu của audio">
-                                    <div className="w-0.5 h-2.5 bg-white/90 rounded-full" />
+                                    className="w-3 h-full bg-white/25 hover:bg-white/50 active:bg-white rounded-l flex items-center justify-center cursor-ew-resize select-none shrink-0 transition-colors"
+                                    title="Kéo sang phải để cắt bỏ đoạn đầu của audio"
+                                  >
+                                    <div className="w-0.5 h-3 bg-white/90 rounded-full" />
                                   </div>
 
-                                  {/* Middle Body (Drag Offset/Position) */}
                                   <div
                                     onPointerDown={(e) => {
                                       e.stopPropagation();
@@ -6667,17 +4693,17 @@ const stTime = ovl.start_time ?? 0;
                                       window.addEventListener('pointermove', onMove);
                                       window.addEventListener('pointerup', onUp);
                                     }}
-                                    className="flex-1 h-full px-1 flex items-center justify-between text-[7px] font-bold text-emerald-100 cursor-grab active:cursor-grabbing select-none overflow-hidden"
-                                    title="Giữ chuột kéo trượt trái / phải để dịch chuyển vị trí phát audio">
-                                    <span className="truncate flex items-center gap-0.5">
+                                    className="flex-1 h-full px-1.5 flex items-center justify-between text-[11px] font-semibold text-white cursor-grab active:cursor-grabbing select-none overflow-hidden"
+                                    title="Giữ chuột kéo trượt trái / phải để dịch chuyển vị trí phát audio"
+                                  >
+                                    <span className="truncate flex items-center gap-1">
                                       🎵 {editState.custom_audio_name || 'Audio'}
                                     </span>
-                                    <span className="shrink-0 opacity-90 font-mono text-[6.5px]">
+                                    <span className="shrink-0 opacity-90 font-mono text-[11px] tabular-nums">
                                       {caOffset > 0 ? `+${caOffset.toFixed(1)}s` : `${caOffset.toFixed(1)}s`}
                                     </span>
                                   </div>
 
-                                  {/* Right Trim Handle (Trim Out - Kéo thu gọn đuôi audio) */}
                                   <div
                                     onPointerDown={(e) => {
                                       e.stopPropagation();
@@ -6708,25 +4734,28 @@ const stTime = ovl.start_time ?? 0;
                                       window.addEventListener('pointermove', onMove);
                                       window.addEventListener('pointerup', onUp);
                                     }}
-                                    className="w-3 h-full bg-white/20 hover:bg-white/50 active:bg-white text-emerald-950 rounded-r flex items-center justify-center cursor-ew-resize select-none shrink-0 transition"
-                                    title="Kéo sang trái để thu gọn đuôi audio">
-                                    <div className="w-0.5 h-2.5 bg-white/90 rounded-full" />
+                                    className="w-3 h-full bg-white/25 hover:bg-white/50 active:bg-white rounded-r flex items-center justify-center cursor-ew-resize select-none shrink-0 transition-colors"
+                                    title="Kéo sang trái để thu gọn đuôi audio"
+                                  >
+                                    <div className="w-0.5 h-3 bg-white/90 rounded-full" />
                                   </div>
                                 </div>
                               </div>
                             </div>
                           ) : (
-                            /* Slot to Add Audio if none yet */
                             <button
+                              type="button"
                               onClick={() => audioFileInputRef.current?.click()}
-                              className="w-full py-1.5 px-2 rounded-lg border border-dashed border-emerald-800/60 bg-emerald-950/20 hover:bg-emerald-950/40 hover:border-emerald-600 transition flex items-center justify-center gap-1.5 text-[8px] text-emerald-300 font-medium">
-                              <Plus className="w-2.5 h-2.5" /> + Thêm Track Âm thanh / Video 1 (Kéo lồng CapCut)
+                              className="w-full py-2 px-2.5 rounded-lg border border-dashed border-emerald-500/40 bg-emerald-500/10 hover:bg-emerald-500/20 hover:border-emerald-400 transition-colors flex items-center justify-center gap-1.5 text-[11px] text-emerald-300 font-medium"
+                            >
+                              <Plus className="w-3.5 h-3.5" />
+                              <span>Thêm Track Âm thanh ngoài</span>
                             </button>
                           )}
 
-                          {/* ── Track 3+: Overlays (if any) ── */}
+                          {/* Track 3+: Overlays */}
                           {editState?.overlays?.length > 0 && (
-                            <div className="space-y-1 pt-1 border-t border-gray-800/50">
+                            <div className="space-y-1.5 pt-1.5 border-t border-[#252b3d]">
                               {editState.overlays.map((ovl, idx) => {
                                 const st = Math.max(0, Math.min(timelineScaleDur, ovl.start_time || 0));
                                 const et = (ovl.end_time && ovl.end_time > 0) ? Math.min(timelineScaleDur, ovl.end_time) : timelineScaleDur;
@@ -6739,34 +4768,36 @@ const stTime = ovl.start_time ?? 0;
                                   <div
                                     key={ovl.id || idx}
                                     onClick={() => selectAndFocusLayer('overlay', idx)}
-                                    className={`group flex items-center gap-1.5 p-1 rounded-lg border transition cursor-pointer ${
+                                    className={`group flex items-center gap-1.5 p-1 rounded-lg border transition-colors cursor-pointer ${
                                       isSel
-                                        ? 'bg-pink-950/40 border-pink-500/70 ring-1 ring-pink-500/40'
-                                        : 'bg-gray-900/60 border-gray-800/60 hover:bg-gray-800/50'
-                                    }`}>
-                                    <div className="w-4 h-4 rounded bg-black flex items-center justify-center overflow-hidden shrink-0 border border-gray-700/50">
+                                        ? 'bg-pink-500/15 border-pink-500/70'
+                                        : 'bg-[#181c29] border-[#252b3d] hover:border-slate-500'
+                                    }`}
+                                  >
+                                    <div className="w-5 h-5 rounded bg-black flex items-center justify-center overflow-hidden shrink-0 border border-[#252b3d]">
                                       {ovl.type !== 'video' ? (
                                         <img src={toAssetUrl(ovl.remove_bg && ovl.remove_bg_url ? ovl.remove_bg_url : ovl.url)} alt="" className="w-full h-full object-contain" />
                                       ) : (
-                                        <Film className="w-2.5 h-2.5 text-pink-400" />
+                                        <Film className="w-3 h-3 text-pink-400" />
                                       )}
                                     </div>
-                                    <div className="flex-1 relative h-3.5 bg-black/80 rounded overflow-hidden border border-gray-800/80">
+                                    <div className="flex-1 relative h-5 bg-[#090b10] rounded overflow-hidden border border-[#252b3d]">
                                       <div
-                                        className={`absolute top-0 bottom-0 rounded-sm transition-all flex items-center justify-between px-1 text-[6px] font-bold text-white ${
+                                        className={`absolute top-0 bottom-0 rounded-sm transition-colors flex items-center justify-between px-1.5 text-[11px] font-semibold text-white tabular-nums ${
                                           isSel
-                                            ? 'bg-gradient-to-r from-pink-500 to-rose-500 shadow-md'
+                                            ? 'bg-pink-600'
                                             : isVisible
                                               ? 'bg-pink-600/70'
-                                              : 'bg-gray-700/50'
+                                              : 'bg-slate-700/60'
                                         }`}
-                                        style={{ left: `${leftPct}%`, width: `${widthPct}%` }}>
-                                        <span className="truncate">{ovl.name || `Layer #${idx+1}`}</span>
-                                        <span className="shrink-0 opacity-80">{st.toFixed(0)}s-{et.toFixed(0)}s</span>
+                                        style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
+                                      >
+                                        <span className="truncate">{ovl.name || `Layer #${idx + 1}`}</span>
+                                        <span className="shrink-0 opacity-90">{st.toFixed(0)}s–{et.toFixed(0)}s</span>
                                       </div>
                                     </div>
                                     <span
-                                      className={`w-1.5 h-1.5 rounded-full shrink-0 ${isVisible ? 'bg-emerald-400 shadow-sm shadow-emerald-500/50' : 'bg-gray-600'}`}
+                                      className={`w-2 h-2 rounded-full shrink-0 ${isVisible ? 'bg-emerald-400' : 'bg-slate-600'}`}
                                       title={isVisible ? 'Đang hiển thị' : 'Đang ẩn tại thời điểm này'}
                                     />
                                   </div>
@@ -6785,446 +4816,224 @@ const stTime = ovl.start_time ?? 0;
       );
 
       // ── 1. Left Column: Media Queue & Batch Manager ──
-      const renderQueueSidebar = () => (
-        <div className="w-72 shrink-0 border-r border-[#23283a] bg-[#10121a] flex flex-col"
-          onDragOver={e => e.preventDefault()} onDrop={handleDropTab2}>
-
-          {/* ── BATCH TABS / QUẢN LÝ CỤM VIDEO ── */}
-          <div className="px-2.5 py-2 border-b border-[#23283a] bg-[#0e1017] shrink-0">
-            <div className="flex items-center justify-between mb-1.5">
-              <span className="text-[9px] font-bold text-indigo-400 uppercase tracking-wider flex items-center gap-1">
-                <Layers className="w-3 h-3" /> Cụm Video ({batches.length})
-              </span>
-              <button
-                onClick={createNewBatch}
-                className="px-2 py-0.5 bg-indigo-600/30 hover:bg-indigo-600 border border-indigo-500/40 rounded-lg text-[9px] font-semibold text-indigo-200 flex items-center gap-1 transition"
-                title="Tạo thêm cụm video mới">
-                <Plus className="w-2.5 h-2.5" /> Thêm cụm
-              </button>
-            </div>
-
-            {/* Batch tabs / chips */}
-            <div className="flex items-center gap-1 overflow-x-auto pb-1 no-scrollbar">
-              {batches.map(b => {
-                const isActive = b.id === activeBatchId;
-                return (
-                  <div
-                    key={b.id}
-                    onClick={() => switchBatch(b.id)}
-                    className={`shrink-0 px-2 py-0.5 rounded text-[8.5px] cursor-pointer flex items-center gap-1 border transition ${
-                      isActive
-                        ? 'bg-indigo-600 border-indigo-400 text-white font-bold shadow-sm'
-                        : 'bg-gray-900 border-gray-800 text-gray-400 hover:text-gray-200 hover:bg-gray-800/60'
-                    }`}
-                    title={`${b.name} (${b.count || 0} clip)${b.output_folder ? '\nThư mục xuất riêng: ' + b.output_folder : ''}`}
-                  >
-                    <span className="max-w-[70px] truncate">{b.name}</span>
-                    <span className={`px-1 py-0.2 rounded-full text-[7.5px] ${isActive ? 'bg-indigo-800 text-white' : 'bg-gray-800 text-gray-500'}`}>
-                      {b.count || 0}
-                    </span>
-                    {batches.length > 1 && (
-                      <button
-                        onClick={(e) => deleteBatch(b.id, e)}
-                        className={`hover:text-red-400 ml-0.5 ${isActive ? 'text-indigo-200' : 'text-gray-600'}`}
-                        title="Xóa cụm này"
-                      >
-                        ×
-                      </button>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-
-            {/* Active batch info: rename + output folder */}
-            {(() => {
-              const curB = batches.find(b => b.id === activeBatchId);
-              if (!curB) return null;
-              return (
-                <div className="mt-1 pt-1 border-t border-gray-800/40 flex flex-col gap-1">
-                  <div className="flex items-center justify-between text-[8px]">
-                    {isEditingBatchName ? (
-                      <div className="flex items-center gap-1 w-full">
-                        <input
-                          type="text"
-                          value={batchNameInput}
-                          onChange={e => setBatchNameInput(e.target.value)}
-                          onKeyDown={e => { if (e.key === 'Enter') saveBatchName(); if (e.key === 'Escape') setIsEditingBatchName(false); }}
-                          className="flex-1 bg-black border border-indigo-500/60 rounded px-1 py-0.5 text-[8.5px] text-white outline-none"
-                          autoFocus
-                        />
-                        <button onClick={saveBatchName} className="px-1.5 py-0.5 bg-indigo-600 text-white rounded text-[7.5px] font-bold">Lưu</button>
-                        <button onClick={() => setIsEditingBatchName(false)} className="text-gray-500 text-[7.5px]">Hủy</button>
-                      </div>
-                    ) : (
-                      <div className="flex items-center justify-between w-full">
-                        <span className="text-gray-300 font-medium truncate flex-1">
-                          📌 <strong className="text-white">{curB.name}</strong>
-                        </span>
-                        <button
-                          onClick={() => { setBatchNameInput(curB.name); setIsEditingBatchName(true); }}
-                          className="text-[7.5px] text-indigo-400 hover:underline shrink-0 ml-1">
-                          Đổi tên
-                        </button>
-                      </div>
-                    )}
-                  </div>
-
-                  {/* Output folder for this batch */}
-                  <div className="flex items-center gap-1 text-[7.5px] text-gray-400 bg-black/40 px-1.5 py-0.5 rounded border border-gray-800/50">
-                    <span className="text-gray-500 shrink-0">📁 Xuất:</span>
-                    <span
-                      onClick={() => openOutput(curB.output_folder || null)}
-                      className={`truncate flex-1 ${curB.output_folder ? 'text-amber-400/90 hover:underline cursor-pointer' : 'text-gray-400 hover:underline cursor-pointer'}`}
-                      title={curB.output_folder ? `${curB.output_folder} (Bấm để mở thư mục)` : 'Theo thư mục chung của ứng dụng (Bấm để mở)'}
-                    >
-                      {curB.output_folder ? curB.output_folder : 'Chung (Default)'}
-                    </span>
-                    <button
-                      onClick={() => pickBatchOutputFolder(curB.id)}
-                      className="text-indigo-400 hover:text-indigo-300 shrink-0 text-[7.5px] font-medium"
-                      title="Chọn thư mục riêng cho cụm này"
-                    >
-                      Đổi
-                    </button>
-                  </div>
-                </div>
-              );
-            })()}
-          </div>
-
-          <div className="px-3 py-2 border-b border-gray-800/50 flex items-center justify-between shrink-0">
-            <div className="flex items-center gap-1.5">
-              <span className="text-[9px] font-bold text-gray-500 uppercase tracking-widest flex items-center gap-1">
-                <Film className="w-2.5 h-2.5 text-emerald-400" />Queue ({editQueue.length})
-              </span>
-              {(() => {
-                const stickeredCount = editQueue.filter(c => {
-                  const ovls = (c.state?.overlays || c.overlays || []);
-                  return ovls.some(o => o && (o.enabled ?? true));
-                }).length;
-                if (stickeredCount > 0) {
-                  return (
-                    <span
-                      className="text-[8px] font-bold text-pink-400 flex items-center gap-0.5 px-1.5 py-0.5 rounded-full bg-pink-950/60 border border-pink-500/30 shadow-xs"
-                      title={`${stickeredCount}/${editQueue.length} video trong queue đã gắn sticker / lớp phủ`}>
-                      <Layers className="w-2 h-2" />
-                      <span>{stickeredCount}</span>
-                    </span>
-                  );
-                }
-                return null;
-              })()}
-            </div>
-            <div className="flex gap-1 items-center">
-              <button onClick={() => post('/dialog/pick_edit_files')}
-                className="px-1.5 py-0.5 bg-indigo-900/60 hover:bg-indigo-700/80 border border-indigo-700/50 rounded text-[8px] font-bold text-indigo-200 transition flex items-center gap-0.5"
-                title="Add Video directly to Edit Queue">
-                <Plus className="w-2.5 h-2.5" /> + Add Video
-              </button>
-              <button onClick={() => post('/edit_queue/clear', {}).then(() => { setEditQueue([]); setSelEditIdx(-1); setSelEditIdxs(new Set()); })}
-                className="text-[9px] text-gray-700 hover:text-red-400 transition p-0.5" title="Clear Queue"><Trash2 className="w-3 h-3" /></button>
-            </div>
-          </div>
-          {/* ── Auto AI Title Toggle for Tab 2 Direct Import  ── */}
-          <div className="px-3 py-1.5 border-b border-gray-800/40 bg-gray-950/40 flex items-center justify-between shrink-0">
-            <div>
-              <span className="text-[8px] font-bold text-gray-300 block">🤖 Tạo tiêu đề AI khi thả video</span>
-              <span className="text-[7px] text-gray-500 block">{config.direct_import_gen_title !== false ? 'Bật: Gemini AI tạo title' : 'Tắt: Thêm nhanh (để trống tiêu đề)'}</span>
-            </div>
-            <Toggle
-              label=""
-              value={config.direct_import_gen_title !== false}
-              onChange={v => updateCfg({ direct_import_gen_title: v })}
-            />
-          </div>
-
-          {/* Compact Title Prompt */}
-          <div className="px-3 py-2 border-b border-gray-800/50 shrink-0">
-            <div className="flex items-center justify-between mb-1">
-              <span className="text-[8px] font-bold text-amber-400/80 flex items-center gap-1">
-                <Sparkles className="w-2.5 h-2.5" />Title Prompt
-              </span>
-              <span className={`text-[7px] font-medium ${config.title_prompt ? 'text-emerald-400' : 'text-gray-600'}`}>
-                {config.title_prompt ? '✨ Custom' : '○ Default'}
-              </span>
-            </div>
-            <textarea
-              value={titlePrompt}
-              onChange={e => setTitlePrompt(e.target.value)}
-              rows={3}
-              placeholder={`Viết prompt tùy chỉnh.\nBiến: {old_title} {description} {highlight_reason}`}
-              className="w-full bg-[#0a0b12] border border-gray-800 rounded p-1.5 text-[8px] font-mono text-gray-300 outline-none focus:border-amber-500/50 resize-none leading-relaxed placeholder:text-gray-700"
-            />
-            <div className="flex gap-1 mt-1">
-              <button onClick={applyTitlePrompt}
-                className="flex-1 py-1 bg-amber-800/50 hover:bg-amber-700/60 border border-amber-700/30 text-amber-200 rounded text-[8px] font-bold transition">
-                ✅ Lưu prompt
-              </button>
-              <button onClick={() => { setTitlePrompt(''); post('/config', { title_prompt: null }); setConfig(p => ({ ...p, title_prompt: null })); }}
-                className="px-2 py-1 bg-gray-800 hover:bg-gray-700 text-gray-500 rounded text-[8px] transition" title="Reset về mặc định">
-                ✕
-              </button>
-            </div>
-            {savedPresets.length > 0 && (
-              <select onChange={e => e.target.value && loadPromptPreset(e.target.value)}
-                defaultValue=""
-                className="w-full mt-1.5 bg-gray-900 border border-gray-800 rounded px-1.5 py-1 text-[8px] text-gray-400 outline-none">
-                <option value="">📂 Load preset…</option>
-                {savedPresets.map(n => <option key={n} value={n}>{n}</option>)}
-              </select>
-            )}
-          </div>
-
-          {/* ── Failed titles retry banner ── */}
-          {editQueue.some(c => c.title_error) && (
-            <div className="px-3 py-1.5 bg-amber-950/60 border-b border-amber-800/60 flex items-center justify-between shrink-0">
-              <span className="text-[8px] font-bold text-amber-300 flex items-center gap-1">
-                <span>⚠️</span> {editQueue.filter(c => c.title_error).length} clip lỗi tiêu đề
-              </span>
-              <button
-                onClick={retryAllFailedTitles}
-                className="px-2 py-0.5 bg-amber-800/80 hover:bg-amber-700 text-amber-100 rounded text-[8px] font-bold transition flex items-center gap-1"
-                title="Thử lại tạo tiêu đề AI cho tất cả clip lỗi (xoay key tự động)"
-              >
-                <RefreshCw className="w-2.5 h-2.5" /> Thử lại tất cả
-              </button>
-            </div>
-          )}
-
-          {/* ── Corrupted / missing clips retry banner (mất mạng / file rỗng) ── */}
-          {editQueue.some(c => c.file_valid === false) && (
-            <div className="px-3 py-1.5 bg-red-950/80 border-b border-red-800/80 flex items-center justify-between shrink-0 animate-pulse">
-              <span className="text-[8px] font-bold text-red-300 flex items-center gap-1">
-                <span>⚠️</span> {editQueue.filter(c => c.file_valid === false).length} clip lỗi file / mất mạng
-              </span>
-              <button
-                onClick={redownloadAllFailedClips}
-                disabled={isRedownloadingAll}
-                className="px-2 py-0.5 bg-red-800 hover:bg-red-700 text-white rounded text-[8px] font-bold transition flex items-center gap-1 shadow-sm"
-                title="Tự động tải lại / cắt lại toàn bộ clip bị lỗi file do mất mạng hoặc ngắt kết nối"
-              >
-                <RefreshCw className={`w-2.5 h-2.5 ${isRedownloadingAll ? 'animate-spin' : ''}`} />
-                <span>{isRedownloadingAll ? 'Đang tải lại…' : 'Tải lại tất cả'}</span>
-              </button>
-            </div>
-          )}
-
-          {/* ── Queue list (virtualized) ── */}
-          <div className="flex-1 overflow-hidden">
-            {editQueue.length === 0
-              ? <div onClick={() => post('/dialog/pick_edit_files')} className="m-3 p-3 border-2 border-dashed border-gray-800/80 rounded-xl text-center text-gray-600 hover:border-indigo-500/40 hover:text-indigo-400 cursor-pointer transition text-[9px] flex flex-col items-center justify-center gap-1">
-                  <Scissors className="w-6 h-6 opacity-30 text-indigo-400 mb-1" />
-                  <span className="font-semibold text-gray-400">+ Add Video to Edit</span>
-                  <span className="text-[8px] text-gray-600 leading-tight">Select or Drag &amp; Drop video files.<br />Gemini AI will analyze &amp; add highlight clip automatically!</span>
-                </div>
-              : <VirtualList
-                  items={editQueue}
-                  itemHeight={54}
-                  containerHeight={Math.max(200, window.innerHeight - 380)}
-                  renderItem={(clip, idx) => {
-                    const isActive   = selEditIdx === idx;
-                    const isMultiSel = selEditIdxs.has(idx);
-
-                    // Overlays / stickers detection
-                    const ovlList = (isActive ? (editState?.overlays || clip.state?.overlays) : clip.state?.overlays) || clip.overlays || [];
-                    const activeOvls = ovlList.filter(o => o && (o.enabled ?? true));
-                    const stickerCount = activeOvls.length;
-                    const totalOvls = ovlList.length;
-
-                    return (
-                      <div
-                        onClick={(e) => {
-                          if (e.shiftKey && lastSelEditIdxRef.current >= 0) {
-                            const from = Math.min(lastSelEditIdxRef.current, idx);
-                            const to   = Math.max(lastSelEditIdxRef.current, idx);
-                            const range = new Set(); for (let i = from; i <= to; i++) range.add(i);
-                            setSelEditIdxs(range);
-                          } else if (e.ctrlKey || e.metaKey) {
-                            setSelEditIdxs(prev => { const n = new Set(prev); n.has(idx) ? n.delete(idx) : n.add(idx); return n; });
-                            lastSelEditIdxRef.current = idx;
-                          } else {
-                            setSelEditIdx(idx); lastSelEditIdxRef.current = idx; setSelEditIdxs(new Set());
-                          }
-                        }}
-                        style={{ height: 54 }}
-                        className={`px-3 py-1.5 border-b border-gray-800/30 cursor-pointer transition flex items-center gap-1.5 ${
-                          isActive ? 'bg-indigo-600/20' : isMultiSel ? 'bg-indigo-900/25' : 'hover:bg-gray-800/40'
-                        } ${
-                          isMultiSel ? 'border-l-2 border-l-indigo-500' : stickerCount > 0 ? 'border-l-2 border-l-pink-500' : 'border-l-2 border-l-transparent'
-                        }`}>
-                        <div className="flex-1 overflow-hidden min-w-0">
-                          <p className="text-[10px] font-medium text-gray-100 truncate">{clip.title || '—'}</p>
-                          <div className="flex items-center gap-1.5 mt-0.5">
-                            <p className="text-[9px] text-gray-500 truncate flex-1">{(clip.clip_path || clip.path || '').split(/[\\\/]/).pop()}</p>
-                            {stickerCount > 0 ? (
-                              <span
-                                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[8px] font-bold bg-pink-950/80 text-pink-300 border border-pink-500/40 shrink-0 shadow-xs"
-                                title={`Đã gắn ${stickerCount} sticker / layer ảnh-video (Lớp phủ đa tầng)`}
-                              >
-                                <Layers className="w-2.5 h-2.5 text-pink-400 shrink-0" />
-                                <span>{stickerCount} {stickerCount === 1 ? 'sticker' : 'stickers'}</span>
-                              </span>
-                            ) : totalOvls > 0 ? (
-                              <span
-                                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[8px] font-medium bg-gray-900 text-gray-500 border border-gray-800 shrink-0"
-                                title={`${totalOvls} sticker đang tắt (disabled)`}
-                              >
-                                <Layers className="w-2.5 h-2.5 text-gray-600 shrink-0" />
-                                <span>{totalOvls} tắt</span>
-                              </span>
-                            ) : null}
-                          </div>
-                        </div>
-                        <div className="flex items-center gap-0.5 shrink-0">
-                          {clip.file_valid === false && (
-                            <button
-                              onClick={e => { e.stopPropagation(); handleRedownloadClip(clip, idx); }}
-                              disabled={redownloadingMap[clip.clip_path || clip.path]}
-                              className="px-1.5 py-0.5 rounded bg-red-950/90 hover:bg-red-900 border border-red-700/80 text-red-200 text-[8px] font-bold flex items-center gap-1 transition shadow-sm animate-pulse mr-1"
-                              title="File clip bị lỗi hoặc rỗng (do mất mạng / gián đoạn) — Click để tải lại ngay!"
-                            >
-                              <RefreshCw className={`w-2.5 h-2.5 ${redownloadingMap[clip.clip_path || clip.path] ? 'animate-spin' : ''}`} />
-                              <span>{redownloadingMap[clip.clip_path || clip.path] ? 'Đang tải…' : 'Tải lại clip'}</span>
-                            </button>
-                          )}
-                          {clip.title_error ? (
-                            <button
-                              onClick={e => { e.stopPropagation(); regenTitle(idx); }}
-                              disabled={regenningIdx === idx}
-                              className="px-1.5 py-0.5 rounded bg-red-950/80 hover:bg-red-900/80 border border-red-800/70 text-red-300 text-[8px] font-bold flex items-center gap-1 transition shadow-sm"
-                              title={clip.title_error_msg ? `Lỗi: ${clip.title_error_msg} — Click để thử lại AI Title` : 'Lỗi tạo tiêu đề — Click để thử lại'}
-                            >
-                              {regenningIdx === idx ? <RefreshCw className="w-2.5 h-2.5 animate-spin" /> : <span>⚠️ Thử lại</span>}
-                            </button>
-                          ) : (
-                            <button
-                              onClick={e => { e.stopPropagation(); regenTitle(idx); }}
-                              disabled={regenningIdx === idx}
-                              className="text-amber-500 hover:text-amber-300 disabled:opacity-40 p-0.5 text-[11px] transition"
-                              title="Tạo lại tiêu đề bằng AI (Xoay key & Tự động Retry)"
-                            >
-                              {regenningIdx === idx ? '⏳' : '✨'}
-                            </button>
-                          )}
-                          <button onClick={e => { e.stopPropagation(); removeEditClip(idx); }}
-                            className="shrink-0 text-gray-700 hover:text-red-400 p-0.5"><Trash2 className="w-2.5 h-2.5" /></button>
-                        </div>
-                      </div>
-                    );
-                  }}
-                />
-            }
-          </div>
-
-
-          <div className="shrink-0 p-2.5 border-t border-gray-800/50 space-y-2">
-            <button onClick={startExport} disabled={isExporting || editQueue.length === 0}
-              className="w-full py-2 rounded-xl bg-emerald-700 hover:bg-emerald-600 disabled:opacity-40 text-white font-bold text-xs flex items-center justify-center gap-2 transition">
-              <Download className="w-3.5 h-3.5" />
-              {isExporting ? `${exportProg.completed}/${exportProg.total} Exporting…` : `Xuất cụm hiện tại (${editQueue.length})`}
-            </button>
-            {batches.length > 1 && (
-              <button onClick={startExportAllBatches} disabled={isExporting}
-                className="w-full py-2 rounded-xl bg-indigo-700 hover:bg-indigo-600 disabled:opacity-40 text-white font-bold text-[11px] flex items-center justify-center gap-1.5 transition">
-                <Sparkles className="w-3.5 h-3.5 text-amber-300" />
-                Xuất tất cả {batches.length} cụm ({batches.reduce((acc, b) => acc + (b.count || 0), 0)} clip)
-              </button>
-            )}
-            {isExporting && <p className="text-[8px] text-emerald-400 text-center truncate">{exportProg.current}</p>}
-          </div>
-
-          {/* ── Copyright & Zalo Support Card (Subtle Bottom Queue Sidebar) ── */}
-          <div
-            onClick={() => setShowSupportModal(true)}
-            className="shrink-0 border-t border-gray-800/70 bg-[#0b0d14] hover:bg-[#131724] px-2.5 py-2 flex items-center gap-2.5 cursor-pointer transition group"
-            title="Bấm để phóng to mã QR Zalo hỗ trợ kỹ thuật"
-          >
-            <img
-              src="/zalo_qr_support.png"
-              alt="QR Zalo Hỗ Trợ"
-              className="w-9 h-9 rounded-md bg-white p-0.5 object-contain shrink-0 shadow-sm group-hover:scale-105 transition-transform"
-            />
-            <div className="min-w-0 flex-1 leading-tight">
-              <p className="text-[9.5px] font-bold text-slate-200 truncate">
-                © Nguyễn Phú Hưng
-              </p>
-              <p className="text-[8.5px] text-sky-400 font-medium truncate mt-0.5">
-                Zalo hỗ trợ: <span className="font-mono font-bold text-sky-300">0372859185</span>
-              </p>
-              <span className="inline-block mt-0.5 text-[7.5px] text-indigo-300 group-hover:text-indigo-200 underline">
-                Bấm xem mã QR ↗
-              </span>
-            </div>
-          </div>
-        </div>
-      );
-
       return (
-        <div className="flex flex-1 overflow-hidden">
-          {renderQueueSidebar()}
+        <div className="flex flex-1 min-h-0 overflow-hidden">
+          <QueueSidebar
+            batches={batches}
+            activeBatchId={activeBatchId}
+            batchNameInput={batchNameInput}
+            setBatchNameInput={setBatchNameInput}
+            isEditingBatchName={isEditingBatchName}
+            setIsEditingBatchName={setIsEditingBatchName}
+            editQueue={editQueue}
+            selEditIdx={selEditIdx}
+            setSelEditIdx={setSelEditIdx}
+            selEditIdxs={selEditIdxs}
+            setSelEditIdxs={setSelEditIdxs}
+            lastSelEditIdxRef={lastSelEditIdxRef}
+            editState={editState}
+            config={config}
+            updateCfg={updateCfg}
+            titlePrompt={titlePrompt}
+            setTitlePrompt={setTitlePrompt}
+            savedPresets={savedPresets}
+            showQueuePromptDrawer={showQueuePromptDrawer}
+            setShowQueuePromptDrawer={setShowQueuePromptDrawer}
+            redownloadingMap={redownloadingMap}
+            isRedownloadingAll={isRedownloadingAll}
+            regenningIdx={regenningIdx}
+            isExporting={isExporting}
+            exportProg={exportProg}
+            handleDropTab2={handleDropTab2}
+            createNewBatch={createNewBatch}
+            switchBatch={switchBatch}
+            deleteBatch={deleteBatch}
+            saveBatchName={saveBatchName}
+            openOutput={openOutput}
+            pickBatchOutputFolder={pickBatchOutputFolder}
+            onPickEditFiles={handlePickEditFiles}
+            onClearQueue={handleClearQueue}
+            applyTitlePrompt={applyTitlePrompt}
+            onResetTitlePrompt={handleResetTitlePrompt}
+            loadPromptPreset={loadPromptPreset}
+            retryAllFailedTitles={retryAllFailedTitles}
+            redownloadAllFailedClips={redownloadAllFailedClips}
+            handleRedownloadClip={handleRedownloadClip}
+            regenTitle={regenTitle}
+            removeEditClip={removeEditClip}
+            startExport={startExport}
+            startExportAllBatches={startExportAllBatches}
+            resetExportedStatus={resetExportedStatus}
+            onOpenSupportModal={handleOpenSupportModal}
+          />
           {renderCenterCanvas()}
-          {renderInspectorSidebar()}
+          <InspectorSidebar
+            inspectorTab={inspectorTab}
+            setInspectorTab={setInspectorTab}
+            selEditIdx={selEditIdx}
+            selEditIdxs={selEditIdxs}
+            currentEditItem={currentEditItem}
+            editState={editState}
+            editQueue={editQueue}
+            setEditQueue={setEditQueue}
+            config={config}
+            updateCfg={updateCfg}
+            selectedLayer={selectedLayer}
+            selectAndFocusLayer={selectAndFocusLayer}
+            syncAllState={syncAllState}
+            regenTitle={regenTitle}
+            regenningIdx={regenningIdx}
+            updateClipTitle={updateClipTitle}
+            patchEdit={patchEdit}
+            selCustomTextIdx={selCustomTextIdx}
+            setSelCustomTextIdx={setSelCustomTextIdx}
+            updateCustomTexts={updateCustomTexts}
+            setFbMockupEnabled={setFbMockupEnabled}
+            inspectorTime={inspectorTime}
+            currentTimeRef={currentTimeRef}
+            setCurrentTime={setCurrentTime}
+            duration={duration}
+            videoRef={videoRef}
+            handleTranscribeSub={handleTranscribeSub}
+            transcribingSub={transcribingSub}
+            isCroppingVideo={isCroppingVideo}
+            setIsCroppingVideo={setIsCroppingVideo}
+            overlayFileInputRef={overlayFileInputRef}
+            handleOverlayUpload={handleOverlayUpload}
+            selOverlayIdx={selOverlayIdx}
+            setSelOverlayIdx={setSelOverlayIdx}
+            isRemovingBg={isRemovingBg}
+            handleRemoveBg={handleRemoveBg}
+            boxMode={boxMode}
+            setBoxMode={setBoxMode}
+            drawMode={drawMode}
+            setDrawMode={setDrawMode}
+            detectingLogo={detectingLogo}
+            setDetectingLogo={setDetectingLogo}
+            detectingSubTracks={detectingSubTracks}
+            setDetectingSubTracks={setDetectingSubTracks}
+            ocrInfo={ocrInfo}
+            setOcrInfo={setOcrInfo}
+            bulkSubJob={bulkSubJob}
+            setBulkSubJob={setBulkSubJob}
+            bulkSubPollRef={bulkSubPollRef}
+            selBlurBoxIdx={selBlurBoxIdx}
+            setSelBlurBoxIdx={setSelBlurBoxIdx}
+            inpaintJob={inpaintJob}
+            setInpaintJob={setInpaintJob}
+            audioFileInputRef={audioFileInputRef}
+            handleAudioUpload={handleAudioUpload}
+            editPresetName={editPresetName}
+            setEditPresetName={setEditPresetName}
+            saveEditPreset={saveEditPreset}
+            editPresets={editPresets}
+            loadEditPreset={loadEditPreset}
+            delEditPreset={delEditPreset}
+            openOutput={openOutput}
+            pickFolder={pickFolder}
+            encoders={encoders}
+            ytCodePrefix={ytCodePrefix}
+            handleUpdatePrefix={handleUpdatePrefix}
+            onSwitchNamingMode={handleSwitchNamingMode}
+            titlePrompt={titlePrompt}
+            setTitlePrompt={setTitlePrompt}
+            defaultPromptHint={DEFAULT_PROMPT_HINT}
+            applyTitlePrompt={applyTitlePrompt}
+            onResetTitlePrompt={handleResetTitlePrompt}
+            savePresetName={savePresetName}
+            setSavePresetName={setSavePresetName}
+            savePromptPreset={savePromptPreset}
+            savedPresets={savedPresets}
+            loadPromptPreset={loadPromptPreset}
+            deletePromptPreset={deletePromptPreset}
+            openConfirm={openConfirm}
+            notify={notify}
+          />
         </div>
       );
     };
 
   // ── Main render ──
 return (
-    <div className="flex flex-col h-screen w-screen bg-[#0b0d13] text-slate-100 overflow-hidden"
+    <div className="flex flex-col h-screen w-screen bg-[#090b10] text-slate-100 overflow-hidden"
       style={{ fontFamily: 'Inter, system-ui, sans-serif' }}>
 
       {/* ── Header ── */}
-      <header className="shrink-0 h-11 border-b border-[#23283a] bg-[#0e1017] px-4 flex items-center justify-between">
-        <div className="flex items-center gap-2">
-          <div className="w-7 h-7 rounded-lg bg-indigo-600/20 border border-indigo-500/30 flex items-center justify-center">
-            <Film className="w-3.5 h-3.5 text-indigo-400" />
+      <header className="shrink-0 h-[52px] border-b border-[#252b3d] bg-[#0e1017] px-4 flex items-center justify-between gap-3">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <div className="w-8 h-8 rounded-lg bg-indigo-500/15 border border-indigo-500/30 flex items-center justify-center shrink-0">
+            <Film className="w-4 h-4 text-indigo-400" />
           </div>
-          <span className="text-sm font-bold text-slate-100 tracking-tight">Viral Bodycam Clipper</span>
-          <span className="text-[10px] text-slate-400 font-mono">v{updateStatus?.local_version || '2.13.1'}</span>
+          <div className="flex items-baseline gap-2 min-w-0">
+            <span className="text-sm font-bold text-slate-100 tracking-tight truncate">OpenCut Bodycam Studio</span>
+            <span className="text-[11px] text-slate-400 font-mono tabular-nums shrink-0">v{updateStatus?.local_version || '2.14.0'}</span>
+          </div>
           <button
+            type="button"
             onClick={() => setShowSupportModal(true)}
-            className="hidden md:flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-sky-500/10 hover:bg-sky-500/20 border border-sky-500/30 text-sky-300 text-[10px] font-medium transition cursor-pointer shadow-sm"
+            className="hidden xl:flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-sky-500/10 hover:bg-sky-500/20 border border-sky-500/30 text-sky-300 text-[11px] font-medium transition-colors cursor-pointer shrink-0"
             title="Bản quyền Nguyễn Phú Hưng — Bấm để xem mã QR & Liên hệ hỗ trợ Zalo 0372859185"
           >
             <span className="w-1.5 h-1.5 rounded-full bg-sky-400" />
             <span>© Nguyễn Phú Hưng</span>
             <span className="text-slate-500">•</span>
-            <span className="text-sky-200 font-semibold">Zalo: 0372859185</span>
+            <span className="text-sky-200 font-semibold tabular-nums">Zalo: 0372859185</span>
           </button>
           {updateStatus?.has_update && (
             <button
+              type="button"
               onClick={() => handleApplyUpdateInApp(false)}
               disabled={updating}
-              className="px-2 py-0.5 rounded-full bg-amber-500/10 border border-amber-500/30 text-amber-300 text-[10px] font-bold flex items-center gap-1 hover:border-amber-400 animate-pulse transition"
+              className="px-2.5 py-1 rounded-full bg-amber-500/15 border border-amber-500/35 text-amber-300 text-[11px] font-semibold flex items-center gap-1 hover:border-amber-400 transition-colors shrink-0"
               title={updateStatus.changelog || 'Bấm để cập nhật bản mới ngay'}
             >
-              <span>⚡ Có bản v{updateStatus.remote_version}</span>
-              {updating ? <span className="animate-spin text-[8px]">⏳</span> : <span>[Cập nhật]</span>}
+              <span>Có bản v{updateStatus.remote_version}</span>
+              {updating ? <RefreshCw className="w-3 h-3 animate-spin" /> : <span className="underline">Cập nhật</span>}
             </button>
           )}
         </div>
 
         {/* ── Tabs ── */}
-        <div className="flex bg-[#151822] border border-[#23283a] rounded-xl p-0.5 gap-0.5 shadow-inner">
-          <button onClick={() => setTab('analyze')}
-            className={`px-3.5 py-1.5 rounded-lg text-xs font-medium transition ${tab === 'analyze' ? 'bg-indigo-600 text-white shadow-sm' : 'text-slate-400 hover:text-slate-200'}`}>
-            🔍 Analyze &amp; Select
+        <div className="flex bg-[#12151f] border border-[#252b3d] rounded-xl p-1 gap-1 shrink-0">
+          <button
+            type="button"
+            data-testid="tab-analyze"
+            onClick={() => setTab('analyze')}
+            className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap ${
+              tab === 'analyze'
+                ? 'bg-indigo-600 text-white shadow-sm shadow-indigo-950/50'
+                : 'text-slate-400 hover:text-slate-200 hover:bg-[#181c29]'
+            }`}
+          >
+            Phân tích &amp; Chọn cảnh
           </button>
-          <button onClick={() => setTab('edit')}
-            className={`px-3.5 py-1.5 rounded-lg text-xs font-medium transition flex items-center gap-1.5 ${tab === 'edit' ? 'bg-indigo-600 text-white shadow-sm' : 'text-slate-400 hover:text-slate-200'}`}>
-            🎬 Edit &amp; Export
+          <button
+            type="button"
+            data-testid="tab-edit"
+            onClick={() => setTab('edit')}
+            className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-colors flex items-center gap-2 whitespace-nowrap ${
+              tab === 'edit'
+                ? 'bg-indigo-600 text-white shadow-sm shadow-indigo-950/50'
+                : 'text-slate-400 hover:text-slate-200 hover:bg-[#181c29]'
+            }`}
+          >
+            <span>Chỉnh sửa &amp; Xuất</span>
             {editQueue.length > 0 && (
-              <span className={`w-4 h-4 rounded-full text-[9px] flex items-center justify-center font-bold ${tab === 'edit' ? 'bg-white/20 text-white' : 'bg-emerald-600 text-white'}`}>{editQueue.length}</span>
+              <span className={`min-w-[20px] h-5 px-1.5 rounded-full text-[11px] flex items-center justify-center font-bold tabular-nums ${
+                tab === 'edit' ? 'bg-white/20 text-white' : 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/35'
+              }`}>
+                {editQueue.length}
+              </span>
             )}
           </button>
         </div>
 
-        {/* ── YouTube Quick Button & Cookie Status in Header ── */}
-        <div className="flex items-center gap-1.5">
+        {/* ── Right Toolbar: YouTube & Actions ── */}
+        <div className="flex items-center gap-2 shrink-0">
           <button
+            type="button"
             onClick={() => { setShowYtModal(true); setYtBatchTab('single'); }}
-            className="studio-btn-ghost px-2.5 py-1 rounded-lg text-xs font-medium flex items-center gap-1.5 transition shadow-sm"
+            className="studio-btn-ghost px-2.5 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1.5"
             title="Nhập link YouTube và để Gemini soi hình ảnh tìm highlight"
           >
             <Youtube className="w-3.5 h-3.5 text-red-400" />
@@ -7232,21 +5041,23 @@ return (
           </button>
 
           <button
+            type="button"
             onClick={() => { setShowYtModal(true); setYtBatchTab('history'); }}
-            className="studio-btn-ghost px-2.5 py-1 rounded-lg text-xs font-medium flex items-center gap-1.5 transition shadow-sm"
+            className="studio-btn-ghost px-2.5 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1.5"
             title="Tra cứu mã video (COP0710_01) để lấy lại link YouTube gốc khi clip nổ"
           >
             <Search className="w-3.5 h-3.5 text-indigo-400" />
-            <span>Tra Cứu Mã</span>
+            <span className="hidden lg:inline">Tra cứu mã</span>
           </button>
 
           {ytCookiesStatus.has_cookies ? (
-            <div className="hidden sm:flex items-center gap-1.5 px-2.5 py-1 bg-[#151822] border border-[#23283a] rounded-lg text-xs text-slate-300">
-              <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
-              <span>Cookie: Đã nạp</span>
+            <div className="hidden md:flex items-center gap-1.5 px-2.5 py-1.5 bg-[#12151f] border border-[#252b3d] rounded-lg text-xs text-slate-300">
+              <span className="w-2 h-2 rounded-full bg-emerald-400 shrink-0" />
+              <span>Cookie</span>
               <button
+                type="button"
                 onClick={handleQuickPasteCookiesFromClipboard}
-                className="text-[10px] text-indigo-400 hover:text-indigo-300 underline ml-0.5"
+                className="text-[11px] text-indigo-400 hover:text-indigo-300 underline ml-0.5 font-medium"
                 title="Dán đè Cookie mới trực tiếp từ Clipboard"
               >
                 Dán mới
@@ -7254,82 +5065,117 @@ return (
             </div>
           ) : (
             <button
+              type="button"
               onClick={handleQuickPasteCookiesFromClipboard}
-              className="studio-btn-ghost px-2.5 py-1 border-amber-600/40 text-amber-300 hover:text-amber-200 rounded-lg text-xs font-medium flex items-center gap-1 transition shadow-sm"
+              className="studio-btn-ghost px-2.5 py-1.5 border-amber-500/40 text-amber-300 hover:text-amber-200 rounded-lg text-xs font-medium flex items-center gap-1"
               title="Dán nhanh Cookie từ Clipboard (1-Click) để chống bot YouTube"
             >
-              <span>🍪 Dán Cookie</span>
+              <span>Dán Cookie</span>
             </button>
           )}
-        </div>
 
-        {/* ── Actions ── */}
-        <div className="flex items-center gap-2">
           {tab === 'analyze' && (
-            isAnalyzing
-              ? <button onClick={stopAnalysis} className="px-3 py-1.5 rounded-lg bg-red-700/80 hover:bg-red-600 text-white text-xs flex items-center gap-1.5 transition">
-                <Square className="w-3 h-3" />STOP ALL
+            isAnalyzing ? (
+              <button
+                type="button"
+                onClick={stopAnalysis}
+                className="studio-btn-danger px-3 py-1.5 rounded-lg text-xs flex items-center gap-1.5"
+              >
+                <Square className="w-3 h-3" />
+                <span>Dừng phân tích</span>
               </button>
-              : <>
-                  {/* Mode selector — hiển trước nút Analyze */}
-                  <div className="flex items-center gap-1 bg-gray-900/60 border border-gray-700/50 rounded-lg p-0.5">
-                    <button
-                      onClick={() => { setAnalysisMode('short'); localStorage.setItem('analysisMode', 'short'); }}
-                      className={`px-2 py-1 rounded text-[9px] font-bold transition ${
-                        analysisMode === 'short'
-                          ? 'bg-indigo-600 text-white'
-                          : 'text-gray-500 hover:text-gray-300'
-                      }`}
-                      title="Tìm khoảnh khắc ngắn ~16s">
-                      ⚡ Short
-                    </button>
-                    <button
-                      onClick={() => { setAnalysisMode('story'); localStorage.setItem('analysisMode', 'story'); }}
-                      className={`px-2 py-1 rounded text-[9px] font-bold transition ${
-                        analysisMode === 'story'
-                          ? 'bg-emerald-600 text-white'
-                          : 'text-gray-500 hover:text-gray-300'
-                      }`}
-                      title="Tìm cảnh trọn vẹn 1m30s–2m (90–120s)">
-                      🎥 Story
-                    </button>
-                  </div>
-                  <button onClick={startAnalysis} disabled={videos.length === 0}
-                    className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white text-xs flex items-center gap-1.5 transition">
-                    <Sparkles className="w-3 h-3" />{analysisMode === 'story' ? 'STORY ANALYZE' : 'ANALYZE ALL'}
+            ) : (
+              <>
+                <div className="flex items-center gap-0.5 bg-[#12151f] border border-[#252b3d] rounded-lg p-0.5">
+                  <button
+                    type="button"
+                    onClick={() => { setAnalysisMode('short'); localStorage.setItem('analysisMode', 'short'); }}
+                    className={`px-2.5 py-1 rounded-md text-[11px] font-semibold transition-colors ${
+                      analysisMode === 'short'
+                        ? 'bg-indigo-600 text-white'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                    title="Tìm khoảnh khắc ngắn ~16s"
+                  >
+                    Ngắn
                   </button>
-                  {totalAllCandidates > 0 && (
-                    <button onClick={sendAllVideosCandidatesToEdit}
-                      disabled={sendAllVideosBusy || isAnalyzing}
-                      className="px-3 py-1.5 rounded-lg bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 disabled:opacity-40 text-white text-xs font-bold flex items-center gap-1.5 shadow-md shadow-emerald-950/40 transition"
-                      title="Cắt toàn bộ candidate của tất cả các video có trong danh sách sang Tab 2">
-                      {sendAllVideosBusy ? <RefreshCw className="w-3 h-3 animate-spin" /> : <Scissors className="w-3 h-3 text-amber-300" />}
-                      {sendAllVideosBusy ? 'Đang cắt tất cả…' : `CẮT TẤT CẢ VIDEO (${totalAllCandidates})`}
-                    </button>
-                  )}
-                </>
+                  <button
+                    type="button"
+                    onClick={() => { setAnalysisMode('story'); localStorage.setItem('analysisMode', 'story'); }}
+                    className={`px-2.5 py-1 rounded-md text-[11px] font-semibold transition-colors ${
+                      analysisMode === 'story'
+                        ? 'bg-emerald-600 text-white'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                    title="Tìm cảnh trọn vẹn 1m30s–2m (90–120s)"
+                  >
+                    Câu chuyện
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => { setAnalysisMode('long'); localStorage.setItem('analysisMode', 'long'); }}
+                    className={`px-2.5 py-1 rounded-md text-[11px] font-semibold transition-colors ${
+                      analysisMode === 'long'
+                        ? 'bg-amber-600 text-white'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                    title="Tìm cảnh trọn vẹn 3–5 phút (180–300s)"
+                  >
+                    Dài 3–5p
+                  </button>
+                </div>
+                <SendTitleToggle config={config} updateCfg={updateCfg} />
+                <button
+                  type="button"
+                  onClick={startAnalysis}
+                  disabled={videos.length === 0}
+                  className="studio-btn-primary px-3.5 py-1.5 rounded-lg text-xs flex items-center gap-1.5 whitespace-nowrap"
+                >
+                  <Sparkles className="w-3.5 h-3.5" />
+                  <span>{analysisMode === 'story' ? 'Phân tích câu chuyện' : analysisMode === 'long' ? 'Phân tích 3–5 phút' : 'Phân tích tất cả'}</span>
+                </button>
+              </>
+            )
           )}
+
           {videos.some(v => v.status === 'error') && (
-            <button onClick={retryErrors} className="px-3 py-1.5 rounded-lg bg-amber-700/60 hover:bg-amber-600 text-white text-xs flex items-center gap-1.5 transition">
-              <RefreshCw className="w-3 h-3" />Retry Errors
+            <button
+              type="button"
+              onClick={retryErrors}
+              className="px-3 py-1.5 rounded-lg bg-amber-600/20 hover:bg-amber-600/35 border border-amber-500/40 text-amber-200 text-xs font-semibold flex items-center gap-1.5 transition-colors"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              <span>Thử lại lỗi</span>
             </button>
           )}
+
           <button
+            type="button"
             onClick={() => {
               const bFolder = tab === 'edit' ? (batches.find(b => b.id === activeBatchId)?.output_folder || null) : null;
               openOutput(bFolder);
             }}
-            className="p-1.5 bg-gray-800 hover:bg-gray-700 rounded-lg"
-            title="Open Output Folder"
+            className="studio-btn-ghost p-2 rounded-lg"
+            title="Mở thư mục xuất"
           >
-            <FolderOpen className="w-3.5 h-3.5 text-amber-400" />
+            <FolderOpen className="w-4 h-4 text-amber-400" />
           </button>
+
           {tab === 'analyze' && (
-            <button onClick={() => setShowLog(p => !p)}
-              className={`relative p-1.5 rounded-lg border transition ${showLog ? 'bg-indigo-900/40 border-indigo-500/30' : 'bg-gray-800 border-gray-700'}`}>
-              <Terminal className="w-3.5 h-3.5 text-gray-400" />
+            <button
+              type="button"
+              data-testid="btn-toggle-log"
+              onClick={() => setShowLog(p => !p)}
+              className={`relative p-2 rounded-lg border transition-colors ${
+                showLog
+                  ? 'bg-indigo-600/20 border-indigo-500/40 text-indigo-300'
+                  : 'bg-[#181c29] border-[#252b3d] text-slate-400 hover:text-white'
+              }`}
+              title="Nhật ký hoạt động"
+            >
+              <Terminal className="w-4 h-4" />
               {errLogs > 0 && (
-                <span className="absolute -top-1 -right-1 w-4 h-4 rounded-full bg-red-500 text-[8px] text-white flex items-center justify-center font-bold">
+                <span className="absolute -top-1 -right-1 min-w-[16px] h-4 px-1 rounded-full bg-red-600 text-[11px] leading-none text-white flex items-center justify-center font-bold tabular-nums">
                   {errLogs > 9 ? '9+' : errLogs}
                 </span>
               )}
@@ -7338,37 +5184,69 @@ return (
         </div>
       </header>
 
+      {/* ── Bulk cut/download progress + cancel banner ── */}
+      {isBulkCutting && (
+        <div className="shrink-0 bg-[#12151f] border-b border-emerald-500/30 px-4 py-2 flex flex-col gap-1.5">
+          <div className="flex items-center gap-2.5 text-xs text-slate-200">
+            <RefreshCw className="w-3.5 h-3.5 animate-spin shrink-0 text-emerald-400" />
+            <span className="flex-1 truncate">
+              {bulkCutProg.current || 'Đang cắt và chuyển các cảnh sang Tab 2…'}
+            </span>
+            <span className="text-emerald-300 font-semibold shrink-0 tabular-nums">
+              {bulkDone}/{bulkTotal} ({bulkPct}%)
+            </span>
+            <button
+              type="button"
+              onClick={stopBulkCut}
+              disabled={isBulkStopping}
+              title="Dừng tải/cắt các cảnh còn lại"
+              className="studio-btn-danger flex items-center gap-1.5 px-3 py-1 rounded-lg text-xs shrink-0"
+            >
+              <Square className="w-3 h-3" />
+              <span>{isBulkStopping ? 'Đang dừng…' : 'Dừng tải'}</span>
+            </button>
+          </div>
+          <div className="w-full h-1.5 bg-[#181c29] rounded-full overflow-hidden">
+            <div
+              className="h-full bg-emerald-500 rounded-full transition-[width] duration-300"
+              style={{ width: `${bulkPct}%` }}
+            />
+          </div>
+        </div>
+      )}
+
       {/* ── Export progress + cancel button ── */}
       {isExporting && (
-        <div className="shrink-0 bg-emerald-900/20 border-b border-emerald-800/30 px-4 py-1.5 flex flex-col gap-1">
-          <div className="flex items-center gap-2 text-[9px] text-emerald-300">
-            <RefreshCw className="w-2.5 h-2.5 animate-spin shrink-0" />
+        <div className="shrink-0 bg-[#12151f] border-b border-indigo-500/30 px-4 py-2 flex flex-col gap-1.5">
+          <div className="flex items-center gap-2.5 text-xs text-slate-200">
+            <RefreshCw className="w-3.5 h-3.5 animate-spin shrink-0 text-indigo-400" />
             <span className="flex-1 truncate">
               {exportProg.clip_name
-                ? `🎬 ${exportProg.clip_name}`
-                : (exportProg.current || 'Processing…')}
+                ? `Đang xuất: ${exportProg.clip_name}`
+                : (exportProg.current || 'Đang xử lý video…')}
             </span>
-            <span className="text-emerald-500 shrink-0 tabular-nums">
+            <span className="text-slate-300 font-semibold shrink-0 tabular-nums">
               {exportProg.completed}/{exportProg.total}
             </span>
             <button
+              type="button"
               onClick={stopExport}
-              title="Stop export"
-              className="flex items-center gap-1 px-2 py-0.5 rounded bg-red-800/70 hover:bg-red-700 text-red-200 transition text-[9px] shrink-0"
+              title="Dừng xuất video"
+              className="studio-btn-danger flex items-center gap-1.5 px-3 py-1 rounded-lg text-xs shrink-0"
             >
-              <Square className="w-2 h-2" />Stop
+              <Square className="w-3 h-3" />
+              <span>Dừng xuất</span>
             </button>
           </div>
-          {/* Per-clip progress bar */}
-          <div className="w-full h-1 bg-emerald-950/60 rounded-full overflow-hidden">
+          <div className="w-full h-1.5 bg-[#181c29] rounded-full overflow-hidden">
             <div
-              className="h-full bg-emerald-400 rounded-full transition-all duration-300"
+              className="h-full bg-indigo-500 rounded-full transition-[width] duration-300"
               style={{ width: `${Math.round((exportProg.clip_pct ?? 0) * 100)}%` }}
             />
           </div>
-          <div className="text-[7px] text-emerald-700 text-right">
+          <div className="text-[11px] text-slate-400 text-right tabular-nums">
             {exportProg.clip_pct > 0
-              ? `${Math.round((exportProg.clip_pct ?? 0) * 100)}% current clip`
+              ? `${Math.round((exportProg.clip_pct ?? 0) * 100)}% clip hiện tại`
               : exportProg.current || ''}
           </div>
         </div>
@@ -7376,13 +5254,14 @@ return (
 
       {/* ── Failed exports panel ── */}
       {exportProg.status === 'done' && (exportProg.failed_items || []).length > 0 && (
-        <div className="shrink-0 bg-red-950/40 border-b border-red-800/40 px-3 py-2">
+        <div className="shrink-0 bg-red-950/35 border-b border-red-500/30 px-4 py-2">
           <div className="flex items-center justify-between mb-1.5">
-            <span className="text-[9px] font-bold text-red-300 flex items-center gap-1">
+            <span className="text-xs font-semibold text-red-300 flex items-center gap-1.5 tabular-nums">
               <span className="text-red-400">⚠</span>
-              {exportProg.failed_items.length} clip{exportProg.failed_items.length > 1 ? 's' : ''} failed to export
+              {exportProg.failed_items.length} clip xuất bị lỗi
             </span>
             <button
+              type="button"
               onClick={async () => {
                 try {
                   const r = await fetch(`${API}/export/retry_failed`, {
@@ -7390,21 +5269,23 @@ return (
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ items: [], threads: 2, crf: 20, preset: 'fast', encoder: 'libx264', resolution: '1080x1920' }),
                   });
-                  if (!r.ok) { const e = await r.json(); alert(e.detail || 'Retry failed'); }
-                } catch(e) { alert('Network error: ' + e.message); }
+                  if (!r.ok) { const e = await r.json(); notify(e.detail || 'Thử lại xuất thất bại', 'error'); }
+                  else notify('🔄 Đang thử lại các clip xuất bị lỗi…', 'info');
+                } catch(e) { notify('Lỗi kết nối: ' + e.message, 'error'); }
               }}
-              className="flex items-center gap-1 px-2 py-0.5 rounded bg-orange-700/80 hover:bg-orange-600 text-white text-[9px] font-semibold transition"
+              className="flex items-center gap-1.5 px-3 py-1 rounded-lg bg-amber-600/80 hover:bg-amber-500 text-white text-xs font-semibold transition-colors"
             >
-              🔄 Retry Failed
+              <RefreshCw className="w-3 h-3" />
+              <span>Thử lại clip lỗi</span>
             </button>
           </div>
-          <div className="space-y-0.5 max-h-20 overflow-y-auto pr-1">
+          <div className="space-y-1 max-h-24 overflow-y-auto pr-1">
             {(exportProg.failed_items || []).map((f, i) => (
-              <div key={i} className="flex items-start gap-1.5 bg-red-900/30 rounded px-2 py-1">
-                <span className="text-red-400 text-[8px] mt-0.5 shrink-0">✕</span>
+              <div key={i} className="flex items-start gap-2 bg-[#181c29] border border-red-500/25 rounded-lg px-2.5 py-1.5">
+                <span className="text-red-400 text-xs mt-0.5 shrink-0">✕</span>
                 <div className="min-w-0">
-                  <p className="text-[8px] text-red-200 font-mono truncate">{f.clip_path?.split(/[\/\\]/).pop()}</p>
-                  <p className="text-[7px] text-red-400/80 truncate" title={f.error}>{f.error}</p>
+                  <p className="text-xs text-red-200 font-mono truncate">{f.clip_path?.split(/[\/\\]/).pop()}</p>
+                  <p className="text-[11px] text-red-300/80 truncate" title={f.error}>{f.error}</p>
                 </div>
               </div>
             ))}
@@ -7412,132 +5293,85 @@ return (
         </div>
       )}
 
-      {/* Call as functions, NOT as <Component/>, so React reconciles in-place
-           and never unmounts/remounts the <video> element mid-playback */}
-      {tab === 'analyze' ? AnalyzeTab() : EditTab()}
+      {tab === 'analyze' ? (
+        <AnalyzeTab
+          config={config}
+          updateCfg={updateCfg}
+          setConfig={setConfig}
+          showKeys={showKeys}
+          setShowKeys={setShowKeys}
+          videos={videos}
+          selVideo={selVideo}
+          setSelVideo={setSelVideo}
+          selCand={selCand}
+          setSelCand={setSelCand}
+          selTitle={selTitle}
+          setSelTitle={setSelTitle}
+          lastCutPath={lastCutPath}
+          setLastCutPath={setLastCutPath}
+          trimStart={trimStart}
+          setTrimStart={setTrimStart}
+          trimEnd={trimEnd}
+          setTrimEnd={setTrimEnd}
+          analysisMode={analysisMode}
+          clipDuration={clipDuration}
+          setClipDuration={setClipDuration}
+          minScoreFilter={minScoreFilter}
+          setMinScoreFilter={setMinScoreFilter}
+          cutBusy={cutBusy}
+          isBulkCutting={isBulkCutting}
+          isBulkStopping={isBulkStopping}
+          bulkDone={bulkDone}
+          bulkTotal={bulkTotal}
+          bulkPct={bulkPct}
+          bulkCutProg={bulkCutProg}
+          totalAllCandidates={totalAllCandidates}
+          cand={cand}
+          titles5={titles5}
+          logs={logs}
+          setLogs={setLogs}
+          showLog={showLog}
+          errLogs={errLogs}
+          openPrompt={openPrompt}
+          notify={notify}
+          onOpenYtBatchModal={handleOpenYtBatchModal}
+          addFiles={addFiles}
+          clearAll={clearAll}
+          removeVideo={removeVideo}
+          reanalyzeVideo={reanalyzeVideo}
+          handleDropTab1={handleDropTab1}
+          openRawCuts={openRawCuts}
+          openOutput={openOutput}
+          pickFolder={pickFolder}
+          onOpenSupportModal={handleOpenSupportModal}
+          stopBulkCut={stopBulkCut}
+          cutClip={cutClip}
+          sendToEdit={sendToEdit}
+          sendAllCandidatesToEdit={sendAllCandidatesToEdit}
+          sendAllVideosCandidatesToEdit={sendAllVideosCandidatesToEdit}
+          retryErrors={retryErrors}
+        />
+      ) : EditTab()}
 
       {/* ── YouTube Direct Visual Analysis & Segment Download Modal ── */}
       {renderYouTubeModal()}
 
-      {/* ── Author Copyright & Zalo QR Support Modal ── */}
-      {showSupportModal && (
-        <div
-          className="fixed inset-0 z-[9990] bg-black/80 backdrop-blur-sm flex items-center justify-center p-4"
-          onClick={() => setShowSupportModal(false)}
-        >
-          <div
-            className="w-full max-w-sm bg-[#111420] border border-sky-500/30 rounded-2xl shadow-2xl p-5 text-slate-100 space-y-4 relative"
-            onClick={e => e.stopPropagation()}
-          >
-            <button
-              onClick={() => setShowSupportModal(false)}
-              className="absolute top-3.5 right-3.5 text-slate-400 hover:text-white bg-slate-800/70 hover:bg-slate-700 rounded-lg p-1.5 transition"
-              title="Đóng"
-            >
-              <X className="w-4 h-4" />
-            </button>
+      <SupportModal
+        open={showSupportModal}
+        onClose={handleCloseSupportModal}
+        localVersion={updateStatus?.local_version}
+        copiedZaloPhone={copiedZaloPhone}
+        onCopyZaloPhone={handleCopyZaloPhone}
+      />
 
-            <div className="text-center space-y-1">
-              <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-indigo-500/15 border border-indigo-500/30 text-indigo-300 text-[10px] font-bold uppercase tracking-wider">
-                OpenCut Bodycam Studio v{updateStatus?.local_version || '2.13.1'}
-              </span>
-              <h3 className="text-base font-extrabold text-white pt-1">
-                Bản quyền của Nguyễn Phú Hưng
-              </h3>
-              <p className="text-xs text-slate-400">
-                Liên hệ hỗ trợ kỹ thuật &amp; cấp quyền sử dụng qua Zalo
-              </p>
-            </div>
+      <ForceUpdateModal
+        updateStatus={updateStatus}
+        updating={updating}
+        onApplyUpdate={handleApplyUpdateInApp}
+      />
 
-            {/* QR Code Card */}
-            <div className="bg-white rounded-2xl p-3.5 mx-auto w-56 shadow-xl border-4 border-sky-500/20 flex flex-col items-center">
-              <img
-                src="/zalo_qr_support.png"
-                alt="Mã QR Zalo Nguyễn Phú Hưng - 0372859185"
-                className="w-full h-auto rounded-lg object-contain"
-              />
-              <span className="text-[10px] font-bold text-slate-700 mt-1">
-                Quét mã QR bằng ứng dụng Zalo
-              </span>
-            </div>
-
-            {/* Phone + Action Buttons */}
-            <div className="bg-[#0b0d14] border border-slate-800 rounded-xl p-3 space-y-2.5">
-              <div className="flex items-center justify-between">
-                <span className="text-xs text-slate-400">Hỗ trợ qua Zalo:</span>
-                <span className="text-sm font-mono font-extrabold text-sky-400 tracking-wide">
-                  0372859185
-                </span>
-              </div>
-              <div className="flex gap-2">
-                <button
-                  onClick={() => {
-                    navigator.clipboard.writeText('0372859185');
-                    setCopiedZaloPhone(true);
-                    setTimeout(() => setCopiedZaloPhone(false), 2000);
-                  }}
-                  className="flex-1 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-semibold flex items-center justify-center gap-1.5 transition"
-                >
-                  <Copy className="w-3.5 h-3.5 text-sky-400" />
-                  <span>{copiedZaloPhone ? 'Đã copy SĐT!' : 'Copy SĐT'}</span>
-                </button>
-                <a
-                  href="https://zalo.me/0372859185"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="flex-1 py-2 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-bold flex items-center justify-center gap-1.5 shadow-md shadow-sky-950/50 transition"
-                >
-                  <ExternalLink className="w-3.5 h-3.5" />
-                  <span>Mở chat Zalo</span>
-                </a>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* ── Mandatory Force-Update Gate Modal (Khóa phiên bản cũ bắt buộc nâng cấp) ── */}
-      {updateStatus?.has_update && updateStatus?.force_update !== false && (
-        <div className="fixed inset-0 z-[9999] bg-black/90 backdrop-blur-md flex items-center justify-center p-4">
-          <div className="w-full max-w-lg bg-[#111420] border-2 border-amber-500/50 rounded-2xl shadow-2xl p-6 text-slate-100 space-y-4">
-            <div className="flex items-center gap-3">
-              <div className="w-11 h-11 rounded-xl bg-amber-500/20 border border-amber-500/40 flex items-center justify-center text-2xl shrink-0">
-                🚀
-              </div>
-              <div>
-                <h2 className="text-base font-bold text-white">Bắt buộc cập nhật phiên bản mới v{updateStatus.remote_version}</h2>
-                <p className="text-xs text-amber-300 font-mono mt-0.5">
-                  Phiên bản hiện tại: v{updateStatus.local_version} ➔ Bản mới bắt buộc: v{updateStatus.remote_version}
-                </p>
-              </div>
-            </div>
-
-            <div className="bg-[#0b0d14] border border-slate-800 rounded-xl p-3.5 text-xs text-slate-300 space-y-1.5 max-h-56 overflow-y-auto whitespace-pre-line leading-relaxed">
-              <p className="text-[11px] font-bold text-indigo-400 uppercase tracking-wider mb-1">Nội dung nâng cấp:</p>
-              {updateStatus.changelog || 'Nâng cấp hiệu năng, sửa lỗi và đồng bộ tính năng mới nhất.'}
-            </div>
-
-            <p className="text-xs text-slate-400 leading-relaxed">
-              Phiên bản cũ <span className="text-slate-200 font-semibold">v{updateStatus.local_version}</span> đã ngừng hoạt động để đảm bảo đồng bộ toàn hệ thống. Hệ thống sẽ tự động tải bản mới và xóa sạch bản cũ trên máy.
-            </p>
-
-            <button
-              onClick={() => handleApplyUpdateInApp(true)}
-              disabled={updating}
-              className="w-full py-3 rounded-xl bg-gradient-to-r from-amber-500 to-orange-600 hover:from-amber-400 hover:to-orange-500 disabled:opacity-50 text-black font-extrabold text-xs uppercase tracking-wider shadow-lg shadow-amber-950/50 flex items-center justify-center gap-2 transition"
-            >
-              {updating ? (
-                <>
-                  <RefreshCw className="w-4 h-4 animate-spin" />
-                  <span>Đang kích hoạt trình nâng cấp & xóa bản cũ...</span>
-                </>
-              ) : (
-                <span>⚡ Cập Nhật Ngay Lên Bản v{updateStatus.remote_version}</span>
-              )}
-            </button>
-          </div>
-        </div>
-      )}
+      <ToastContainer toasts={toasts} onDismiss={dismissToast} />
+      <StudioDialog dialog={dialogState} onConfirm={handleDialogConfirm} onCancel={handleDialogCancel} />
     </div>
   );
 }

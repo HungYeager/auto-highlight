@@ -30,8 +30,8 @@ export const Slider = ({ label, value, min, max, step = 1, onChange, unit = '' }
 
   return (
     <div>
-      <div className="flex justify-between mb-0.5">
-        <span className="text-[10px] text-slate-400">{label}</span>
+      <div className="flex justify-between items-center mb-1">
+        <span className="text-xs text-slate-300">{label}</span>
         {editing ? (
           <input
             ref={inputRef}
@@ -41,13 +41,13 @@ export const Slider = ({ label, value, min, max, step = 1, onChange, unit = '' }
             onChange={e => setDraft(e.target.value)}
             onBlur={commit}
             onKeyDown={onKeyDown}
-            className="w-14 text-right text-[10px] font-mono bg-indigo-950 border border-indigo-500 rounded px-1 py-0 text-indigo-200 outline-none [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
+            className="w-16 text-right text-xs font-mono tabular-nums bg-[#181c29] border border-indigo-500 rounded-md px-1.5 py-0.5 text-indigo-200 outline-none [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
           />
         ) : (
           <span
             onClick={startEdit}
             title="Click để nhập số trực tiếp"
-            className="text-[10px] text-indigo-300 font-mono cursor-text hover:bg-indigo-900/50 hover:text-indigo-200 rounded px-1 transition select-none"
+            className="text-xs text-indigo-300 font-mono tabular-nums cursor-text hover:bg-indigo-900/50 hover:text-indigo-200 rounded-md px-1.5 py-0.5 transition-colors select-none"
           >
             {fmt(value)}{unit}
           </span>
@@ -55,7 +55,7 @@ export const Slider = ({ label, value, min, max, step = 1, onChange, unit = '' }
       </div>
       <input type="range" min={min} max={max} step={step} value={value}
         onChange={e => onChange(isFloat ? parseFloat(e.target.value) : parseInt(e.target.value))}
-        className="w-full h-1 accent-indigo-500" />
+        className="w-full h-1.5 accent-indigo-500" />
     </div>
   );
 };

@@ -36,50 +36,166 @@
   font-display: swap;
 }
 
+@layer base {
+  html {
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    color-scheme: dark;
+  }
+
+  /* Custom studio range sliders */
+  input[type='range'] {
+    -webkit-appearance: none;
+    appearance: none;
+    background: #252b3d;
+    height: 6px;
+    border-radius: 9999px;
+    cursor: pointer;
+  }
+  input[type='range']::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 14px;
+    height: 14px;
+    border-radius: 9999px;
+    background: #5b6cff;
+    border: 2px solid #0e1017;
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.5);
+    transition: transform 120ms ease-out, background-color 120ms ease-out;
+  }
+  input[type='range']::-webkit-slider-thumb:hover {
+    background: #7c8aff;
+    transform: scale(1.1);
+  }
+  input[type='range']::-moz-range-thumb {
+    width: 14px;
+    height: 14px;
+    border-radius: 9999px;
+    background: #5b6cff;
+    border: 2px solid #0e1017;
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.5);
+  }
+}
+
+@keyframes toast-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
 @layer utilities {
+  .animate-toast-in {
+    animation: toast-in 160ms ease-out forwards;
+  }
+
   .glass-panel {
-    background: rgba(16, 18, 26, 0.85);
+    background: rgba(18, 21, 31, 0.9);
     backdrop-filter: blur(16px);
     -webkit-backdrop-filter: blur(16px);
-    border: 1px solid rgba(255, 255, 255, 0.07);
+    border: 1px solid #252b3d;
   }
-  
+
   .glass-card {
-    background: rgba(21, 24, 34, 0.7);
+    background: rgba(24, 28, 41, 0.85);
     backdrop-filter: blur(10px);
-    border: 1px solid rgba(255, 255, 255, 0.05);
+    border: 1px solid #252b3d;
   }
 
   .glow-button {
-    box-shadow: 0 0 16px rgba(99, 102, 241, 0.28);
+    box-shadow: 0 0 16px rgba(91, 108, 255, 0.28);
+  }
+
+  .studio-btn-primary {
+    background: #4f5ef5;
+    border: 1px solid rgba(124, 138, 255, 0.35);
+    color: #ffffff;
+    transition-property: background-color, border-color, color, transform;
+    transition-duration: 150ms;
+    transition-timing-function: ease-out;
+  }
+  .studio-btn-primary:hover:not(:disabled) {
+    background: #5b6cff;
+    border-color: rgba(165, 180, 252, 0.5);
+  }
+  .studio-btn-primary:active:not(:disabled) {
+    transform: scale(0.98);
+  }
+
+  .studio-btn-secondary {
+    background: #181c29;
+    border: 1px solid #252b3d;
+    color: #e2e8f0;
+    transition-property: background-color, border-color, color, transform;
+    transition-duration: 150ms;
+    transition-timing-function: ease-out;
+  }
+  .studio-btn-secondary:hover:not(:disabled) {
+    background: #202638;
+    border-color: #343d56;
+    color: #ffffff;
+  }
+  .studio-btn-secondary:active:not(:disabled) {
+    transform: scale(0.98);
+  }
+
+  .studio-btn-danger {
+    background: rgba(239, 68, 68, 0.16);
+    border: 1px solid rgba(239, 68, 68, 0.4);
+    color: #fecaca;
+    transition-property: background-color, border-color, color, transform;
+    transition-duration: 150ms;
+    transition-timing-function: ease-out;
+  }
+  .studio-btn-danger:hover:not(:disabled) {
+    background: #dc2626;
+    border-color: #ef4444;
+    color: #ffffff;
+  }
+  .studio-btn-danger:active:not(:disabled) {
+    transform: scale(0.98);
   }
 
   /* Professional Studio button with subdued border and clear hover */
   .studio-btn-ghost {
-    background: rgba(21, 24, 34, 0.6);
-    border: 1px solid #23283a;
+    background: rgba(24, 28, 41, 0.72);
+    border: 1px solid #252b3d;
     color: #e2e8f0;
-    transition: all 0.15s ease-in-out;
+    transition-property: background-color, border-color, color, transform;
+    transition-duration: 150ms;
+    transition-timing-function: ease-out;
   }
-  .studio-btn-ghost:hover {
-    background: #1c202e;
-    border-color: rgba(99, 102, 241, 0.45);
+  .studio-btn-ghost:hover:not(:disabled) {
+    background: #1f2435;
+    border-color: rgba(91, 108, 255, 0.5);
     color: #ffffff;
+  }
+  .studio-btn-ghost:active:not(:disabled) {
+    transform: scale(0.98);
+  }
+
+  .studio-img-frame {
+    outline: 1px solid rgba(255, 255, 255, 0.1);
+    outline-offset: -1px;
   }
 }
 
 /* Custom scrollbars matching dark studio panels */
 ::-webkit-scrollbar {
-  width: 5px;
-  height: 5px;
+  width: 6px;
+  height: 6px;
 }
 ::-webkit-scrollbar-track {
-  background: #0b0d13;
+  background: #0e1017;
 }
 ::-webkit-scrollbar-thumb {
-  background: #23283a;
+  background: #252b3d;
   border-radius: 4px;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: #6366f1;
+  background: #5b6cff;
 }

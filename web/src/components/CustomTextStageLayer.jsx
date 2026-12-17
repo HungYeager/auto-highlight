@@ -1,10 +1,11 @@
 import React, { useState } from 'react';
 import { RotateCw, Copy, Trash2 } from 'lucide-react';
 import { FONT_MAP, wrapTitleText } from '../utils/canvasCompositor';
+import { frameDims } from '../utils/frame';
 
 /**
  * Deep Module: CustomTextStageLayer.jsx
- * Renders all freeform custom text / emoji layers on the 9:16 stage (324x576)
+ * Renders all freeform custom text / emoji layers on the clip's frame stage (SW×SH = 0.3 × design canvas)
  * with CapCut-style interactive drag, 4-corner resize (width wrap_pct + font_size),
  * top rotation handle, double-click inline editing, and timeline visibility indicator.
  */
@@ -16,8 +17,10 @@ export default function CustomTextStageLayer({
   canvasRef,
   onSelectLayer,
   onUpdateCustomTexts,
+  frame,
 }) {
   const [editingIdx, setEditingIdx] = useState(-1);
+  const { CW: FW, CH: FH, SW, SH } = frameDims(frame);
   const scale = 324 / 1080;
 
   const updateOne = (idx, patch, commit = false) => {
@@ -39,7 +42,7 @@ export default function CustomTextStageLayer({
     const copy = {
       ...src,
       id: `ctxt_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-      y: Math.min(1860, (src.y ?? 960) + 70),
+      y: Math.min(FH - 60, (src.y ?? FH / 2) + 70),
     };
     const next = [...customTexts, copy];
     onUpdateCustomTexts(next, true);
@@ -54,21 +57,21 @@ export default function CustomTextStageLayer({
 
     const rect = canvasRef.current
       ? canvasRef.current.getBoundingClientRect()
-      : { width: 324, height: 576 };
+      : { width: SW, height: SH };
     const startX = e.clientX;
     const startY = e.clientY;
     const item = customTexts[idx] || {};
     const origX = item.x ?? 0;
-    const origY = item.y ?? 1290;
+    const origY = item.y ?? Math.round(FH * 0.672);
     let latestPatch = null;
 
     const onMove = (me) => {
-      const dx1080 = Math.round(((me.clientX - startX) / (rect.width || 324)) * 1080);
-      const dy1920 = Math.round(((me.clientY - startY) / (rect.height || 576)) * 1920);
-      let newX = Math.max(-520, Math.min(520, origX + dx1080));
+      const dx1080 = Math.round(((me.clientX - startX) / (rect.width || SW)) * FW);
+      const dy1920 = Math.round(((me.clientY - startY) / (rect.height || SH)) * FH);
+      let newX = Math.max(-(FW / 2 - 20), Math.min(FW / 2 - 20, origX + dx1080));
       // Snap to horizontal center when close to 0
       if (Math.abs(newX) < 12) newX = 0;
-      const newY = Math.max(20, Math.min(1900, origY + dy1920));
+      const newY = Math.max(20, Math.min(FH - 20, origY + dy1920));
       latestPatch = { x: newX, y: newY };
       updateOne(idx, latestPatch, false);
     };
@@ -159,10 +162,10 @@ export default function CustomTextStageLayer({
 
         if (!isVisibleAtTime && !isSelected) return null;
 
-        const yPct = Math.max(0, Math.min(100, ((item.y ?? 1290) / 1920) * 100));
+        const yPct = Math.max(0, Math.min(100, ((item.y ?? Math.round(FH * 0.672)) / FH) * 100));
         const textX = (item.x || 0) * scale;
         const wrapPct = Math.max(0.15, Math.min(1.0, item.wrap_pct ?? 0.78));
-        const fullContainerW = 324 - 16;
+        const fullContainerW = SW - 16;
         const boxW = fullContainerW * wrapPct;
         const fontSize1080 = item.font_size || 40;
         const fontSize = Math.max(8, Math.round(fontSize1080 * scale));
@@ -214,7 +217,7 @@ export default function CustomTextStageLayer({
 
         // Compute wrapped lines at 1080p scale for 1:1 parity with export
         const isBubbleMode = boxMode === 'capcut' || boxMode === 'badges';
-        const fullW1080 = 1080 - 2 * 26.67;
+        const fullW1080 = FW - 2 * 26.67;
         const boxW1080 = fullW1080 * wrapPct;
         const lPadX1080 = Math.max(6.0, Math.round(fontSize1080 * 0.35));
         const padX1080 = boxMode === 'none' ? 8.0 : isBubbleMode ? 20.0 + lPadX1080 : 40.0;

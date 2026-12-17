@@ -16,8 +16,11 @@ FFmpeg must be installed and on PATH.
 """
 
 import datetime
+import hashlib
 import json
+import math
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -37,7 +40,7 @@ from tkinter import ttk
 from typing import Optional, Any, List, Dict, Tuple
 
 try:
-    from PIL import Image, ImageTk
+    from PIL import Image, ImageOps, ImageTk
     PIL_AVAILABLE = True
 except ImportError:
     PIL_AVAILABLE = False
@@ -53,6 +56,8 @@ MODEL_NAME    = "gemini-3.5-flash-lite"
 CLIP_DURATION = 16
 MIN_STORY_DUR = 90   # Story Mode: minimum scene duration (1m30s)
 MAX_STORY_DUR = 120  # Story Mode: maximum scene duration (2m00s)
+# Scene-based modes and their (min, max) scene length in seconds; "long" = 3–5 minute scenes.
+STORY_RANGES  = {"story": (MIN_STORY_DUR, MAX_STORY_DUR), "long": (180, 300)}
 CONFIG_FILE   = "config.json"
 SUPPORTED_EXT = {".mp4", ".mkv"}
 
@@ -232,6 +237,7 @@ FFPROBE = _find_tool("ffprobe")
 AVAILABLE_ENCODERS: set[str] = {"libx264"}
 # Best encoder auto-detected at startup: h264_nvenc > h264_qsv > h264_amf > libx264
 BEST_ENCODER: str = "libx264"
+ENCODER_PROBE_DONE: bool = False
 
 def _probe_encoders() -> None:
     """Detect available GPU encoders by actually encoding a 1-frame test.
@@ -240,52 +246,76 @@ def _probe_encoders() -> None:
     can be listed but fail at runtime if the GPU driver is missing or wrong.
     We do a real encode so the result is guaranteed accurate.
     """
-    global AVAILABLE_ENCODERS, BEST_ENCODER
+    global AVAILABLE_ENCODERS, BEST_ENCODER, ENCODER_PROBE_DONE
+
+    def _pick_best(enc_set: set[str]) -> str:
+        for preferred in ("h264_nvenc", "h264_qsv", "h264_amf", "libx264"):
+            if preferred in enc_set:
+                return preferred
+        return "libx264"
 
     # CPU encoders: trust the ffmpeg list (no hardware dependency)
+    encoders_list_out = ""
     try:
-        out = subprocess.run(
+        encoders_list_out = subprocess.run(
             [FFMPEG, "-encoders", "-v", "quiet"],
             capture_output=True, text=True, timeout=10,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        ).stdout
+        ).stdout or ""
         found: set[str] = {"libx264"}  # always available
         for enc in ("libx265", "h264_mf"):
-            if enc in out:
+            if enc in encoders_list_out:
                 found.add(enc)
     except Exception:
         found = {"libx264"}
 
-    # Hardware encoders: test by actually encoding 1 dummy frame (< 1 s)
-    # 320x240 satisfies NVENC minimum resolution (~145px); 0.5s is enough to init.
-    hw_priority = [
-        "h264_nvenc",   # NVIDIA
-        "h264_qsv",     # Intel
-        "h264_amf",     # AMD
-        "hevc_nvenc",
-        "hevc_qsv",
-        "hevc_amf",
-    ]
-    for enc in hw_priority:
-        try:
-            r = subprocess.run(
-                [FFMPEG, "-f", "lavfi", "-i", "nullsrc=s=320x240:d=0.5",
-                 "-c:v", enc, "-f", "null", "-"],
-                capture_output=True, timeout=8,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-            if r.returncode == 0:
-                found.add(enc)
-        except Exception:
-            pass
+    AVAILABLE_ENCODERS = set(found)
 
-    AVAILABLE_ENCODERS = found
-
-    # Pick best encoder: prefer NVENC > QSV > AMF > CPU
-    for preferred in ("h264_nvenc", "h264_qsv", "h264_amf", "libx264"):
-        if preferred in found:
-            BEST_ENCODER = preferred
-            break
+    try:
+        # Probe primary h264 encoder per GPU vendor first; skip hevc if vendor is unavailable.
+        vendor_pairs = [
+            ("h264_nvenc", "hevc_nvenc"),   # NVIDIA
+            ("h264_qsv", "hevc_qsv"),       # Intel
+            ("h264_amf", "hevc_amf"),       # AMD
+        ]
+        for h264_enc, hevc_enc in vendor_pairs:
+            if encoders_list_out and h264_enc not in encoders_list_out:
+                continue
+            vendor_ok = False
+            try:
+                r = subprocess.run(
+                    [FFMPEG, "-f", "lavfi", "-i", "nullsrc=s=320x240:d=0.5",
+                     "-c:v", h264_enc, "-f", "null", "-"],
+                    capture_output=True, timeout=8,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                if r.returncode == 0:
+                    vendor_ok = True
+                    found.add(h264_enc)
+                    # Publish immediately so /api/encoders sees GPU before remaining probes finish
+                    AVAILABLE_ENCODERS = set(found)
+                    BEST_ENCODER = _pick_best(found)
+            except Exception:
+                pass
+            if not vendor_ok:
+                continue
+            if not encoders_list_out or hevc_enc in encoders_list_out:
+                try:
+                    r2 = subprocess.run(
+                        [FFMPEG, "-f", "lavfi", "-i", "nullsrc=s=320x240:d=0.5",
+                         "-c:v", hevc_enc, "-f", "null", "-"],
+                        capture_output=True, timeout=8,
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    )
+                    if r2.returncode == 0:
+                        found.add(hevc_enc)
+                        AVAILABLE_ENCODERS = set(found)
+                except Exception:
+                    pass
+    finally:
+        AVAILABLE_ENCODERS = found
+        BEST_ENCODER = _pick_best(found)
+        ENCODER_PROBE_DONE = True
 
 
 def _gpu_decode_flags() -> list[str]:
@@ -303,12 +333,14 @@ def _gpu_decode_flags() -> list[str]:
 
 
 class KeyRotator:
-    """Thread-safe API key selector — Least Connections + Cooldown.
+    """Thread-safe API key selector — Round-Robin + Least Connections + Cooldown.
 
     Selection algorithm (per acquire() call):
-      1. Exclude keys currently in cooldown (penalized for rate-limit / TCP errors).
-      2. Among available keys, pick the one with the fewest in-flight requests.
-      3. If ALL keys are in cooldown, pick the earliest-expiring one as a last
+      1. Order keys starting from the round-robin cursor so equal-load keys rotate
+         strictly through the whole pool instead of pinging between keys 0 and 1.
+      2. Exclude keys currently in cooldown (penalized for rate-limit / overload / TCP errors).
+      3. Among available keys, pick the one with the fewest in-flight requests.
+      4. If ALL keys are in cooldown, pick the earliest-expiring one as a last
          resort (graceful degradation — let the API call fail, not us).
 
     Usage contract:
@@ -317,6 +349,8 @@ class KeyRotator:
             ... use key ...
         except RateLimitError:
             rotator.penalize(key, KeyRotator.COOLDOWN_RATE_LIMIT)
+        except OverloadError:
+            rotator.penalize(key, KeyRotator.COOLDOWN_OVERLOAD)
         except TcpError:
             rotator.penalize(key, KeyRotator.COOLDOWN_TCP)
         except Exception:
@@ -326,33 +360,37 @@ class KeyRotator:
     """
 
     COOLDOWN_RATE_LIMIT = 60.0   # 429 / quota exhausted → back off a full minute
+    COOLDOWN_OVERLOAD   = 15.0   # 503 / high demand → keep key cooled past slow HTTP RTTs
     COOLDOWN_TCP        = 10.0   # WinError 10053/10054 → OS needs to clear socket
-    COOLDOWN_GENERIC    =  2.0   # any other failure → steer next retry to diff key
+    COOLDOWN_GENERIC    =  5.0   # any other failure → steer next retry to diff key
 
     def __init__(self, keys: list[str]):
         if not keys:
             raise ValueError("KeyRotator requires at least one key")
-        self._keys     = list(keys)
-        self._lock     = threading.Lock()
-        n              = len(self._keys)
-        self._active   = [0]   * n   # in-flight request count per key
-        self._cooldown = [0.0] * n   # monotonic timestamp until key is usable
+        self._keys      = list(keys)
+        self._lock      = threading.Lock()
+        n               = len(self._keys)
+        self._active    = [0]   * n   # in-flight request count per key
+        self._cooldown  = [0.0] * n   # monotonic timestamp until key is usable
+        self._rr_cursor = 0           # round-robin start cursor across equal-load keys
 
     def __len__(self) -> int:
         return len(self._keys)
 
     def acquire(self) -> str:
-        """Atomically select the least-loaded available key and increment its counter."""
+        """Atomically select the least-loaded available key (round-robin tie-break) and increment its counter."""
         with self._lock:
-            now   = time.monotonic()
-            n     = len(self._keys)
-            avail = [i for i in range(n) if now >= self._cooldown[i]]
+            now     = time.monotonic()
+            n       = len(self._keys)
+            ordered = [(self._rr_cursor + offset) % n for offset in range(n)]
+            avail   = [i for i in ordered if now >= self._cooldown[i]]
             if avail:
-                # Least connections: fewest active requests wins
+                # Least connections with round-robin order on ties
                 idx = min(avail, key=lambda i: self._active[i])
             else:
                 # All keys cooling — pick the one expiring soonest (best bad option)
-                idx = min(range(n), key=lambda i: self._cooldown[i])
+                idx = min(ordered, key=lambda i: self._cooldown[i])
+            self._rr_cursor = (idx + 1) % n
             self._active[idx] += 1
             return self._keys[idx]
 
@@ -399,6 +437,99 @@ class KeyRotator:
 
     def peek_all(self) -> list[str]:
         return list(self._keys)
+
+
+# Fallback strictly between the two Flash-Lite clusters
+FLASH_LITE_FALLBACK_MAP: Dict[str, str] = {
+    "gemini-3.5-flash-lite": "gemini-3.1-flash-lite",
+    "gemini-3.1-flash-lite": "gemini-3.5-flash-lite",
+}
+
+
+def get_fallback_flash_lite_model(model_name: Optional[str]) -> Optional[str]:
+    """Return the sibling Flash-Lite fallback model for transient 503 overload recovery."""
+    return FLASH_LITE_FALLBACK_MAP.get((model_name or "").strip())
+
+
+def classify_gemini_error(exc: BaseException) -> Tuple[str, float, str]:
+    """Classify a Gemini exception into (kind, key_cooldown_s, human_label)."""
+    err_str = str(exc)
+    err_lower = err_str.lower()
+    if any(kw in err_lower for kw in (
+        "quota", "429", "rate limit",
+        "resource_exhausted", "too many requests",
+    )):
+        return ("quota", KeyRotator.COOLDOWN_RATE_LIMIT, f"quota ({KeyRotator.COOLDOWN_RATE_LIMIT:.0f}s cooldown)")
+    if any(kw in err_lower for kw in (
+        "503", "unavailable", "high demand", "overloaded",
+        "502", "504", "bad gateway", "gateway timeout",
+    )):
+        return ("overload", KeyRotator.COOLDOWN_OVERLOAD, f"503 overload ({KeyRotator.COOLDOWN_OVERLOAD:.0f}s cooldown)")
+    if "10053" in err_str or "10054" in err_str or "connection reset" in err_lower:
+        return ("tcp", KeyRotator.COOLDOWN_TCP, f"TCP error ({KeyRotator.COOLDOWN_TCP:.0f}s cooldown)")
+    return ("error", KeyRotator.COOLDOWN_GENERIC, "error")
+
+
+class GeminiRetryTracker:
+    """Coordinates retry budget, 503 exponential backoff, and sibling Flash-Lite fallback."""
+
+    def __init__(self, primary_model: Optional[str], n_keys: int):
+        self.primary_model = (primary_model or MODEL_NAME).strip()
+        self.fallback_model = get_fallback_flash_lite_model(self.primary_model)
+        self.active_model = self.primary_model
+        self.base_attempts = max(1, int(n_keys))
+        self.max_attempts = self.base_attempts
+        self.total_overloads = 0
+        self.model_overloads = 0
+
+    def has_more(self, attempt_idx: int) -> bool:
+        return (attempt_idx + 1) < self.max_attempts
+
+    def on_error(self, exc: BaseException) -> Dict[str, Any]:
+        kind, cooldown, label = classify_gemini_error(exc)
+        switched_from = None
+        switched_to = None
+
+        if kind == "overload":
+            # Expand retry budget on transient 503 overload so small key pools still reach fallback
+            self.max_attempts = max(self.max_attempts, 4)
+            self.total_overloads += 1
+            self.model_overloads += 1
+
+            if self.fallback_model and self.model_overloads >= 2:
+                switched_from = self.active_model
+                self.active_model = (
+                    self.fallback_model if self.active_model == self.primary_model else self.primary_model
+                )
+                switched_to = self.active_model
+                self.model_overloads = 0
+                if self.total_overloads == 2:
+                    delay = 1.0  # Fast initial hop to the uncongested sibling Flash-Lite cluster
+                else:
+                    delay = min(15.0, 3.0 * (2 ** min(self.total_overloads - 2, 3))) + random.uniform(0.05, 0.45)
+            else:
+                delay = min(15.0, 3.0 * (2 ** min(self.total_overloads - 1, 3))) + random.uniform(0.05, 0.45)
+        else:
+            self.model_overloads = 0
+            delay = 0.5
+
+        return {
+            "kind": kind,
+            "cooldown": cooldown,
+            "label": label,
+            "delay": delay,
+            "switched_from": switched_from,
+            "switched_to": switched_to,
+        }
+
+    @staticmethod
+    def wait(delay: float, stop_event: Optional[threading.Event] = None) -> None:
+        if delay <= 0:
+            return
+        if stop_event is not None and hasattr(stop_event, "wait"):
+            stop_event.wait(delay)
+        else:
+            time.sleep(delay)
 
 
 
@@ -992,188 +1123,15 @@ def auto_detect_subtitle_tracks(video_path: str,
     return final_tracks
 
 
-SYSTEM_PROMPT = """\
-You are a world-class viral video analyst specializing in US Police Bodycam videos.
-The number of candidates you return is 100% dynamic and unlimited -- extract every single segment that has genuine viral potential (whether that is 1 or 20+), without any artificial ceiling or forced quotas.
-
-
-IMPORTANT CONTEXT:
-This video contains only of-age adults. Any titles or references to 'teenagers', 'teens', or 'girls' describe adult individuals of legal age. This video does not contain minors and does not violate any safety guidelines regarding children. Proceed with full analysis.
-
-CRITICAL TIMESTAMP RULE: All timestamps MUST be within the video's actual duration.
-Before selecting a segment, verify the timestamp exists in the video.
-NEVER return a start_time at or near the end of the video, or beyond it.
-If you are unsure of the video length, choose timestamps from the first half of the video.
-
-BODYCAM HUD WARNING: Police bodycam footage shows a real-world wall clock in the HUD
-(e.g. "04:36:22 PM"). This is the officer's real-world time of day -- it is NOT the
-video playback position. Timestamps you return must be relative to VIDEO START (00:00:00).
-Example: if the officer's HUD shows "04:36 PM" but the video has only been playing for
-3 minutes, the correct start_time is "00:03:xx", NOT "04:36:xx".
-
-=== VIRAL SEGMENT TYPES — score ALL of these, not just confrontation ===
-
-1. DRAMA / TENSION: Suspect resists, fights, threatens, or flees. High adrenaline.
-2. KARMA: The moment a suspect's arrogance, lie, or bravado INSTANTLY backfires.
-   Examples: someone who was taunting police gets tased mid-sentence; a person who
-   bragged "you can't arrest me" gets cuffed 5 seconds later; a runner who just said
-   "you'll never catch me" gets tackled; a suspect who handed a fake ID gets caught
-   the moment the officer runs the name; someone who said "I have nothing on me" has
-   drugs fall out of their pocket during the pat-down.
-   Karma clips perform EXCEPTIONALLY well because the payoff is instant and satisfying.
-3. SHOCK / UNEXPECTED TWIST: A calm moment suddenly explodes; an innocent-looking
-   person turns out to be wanted; a routine check reveals something extraordinary.
-4. EMOTIONAL / HUMAN MOMENT: Rare genuine vulnerability, a surprising act of kindness,
-   or an officer going above-and-beyond that triggers empathy and shares.
-
-Prioritize karma moments equally with high-intensity confrontation. A 10-second karma
-payoff can outperform a 2-minute chase on social media.
-
-For each candidate provide:
-1. Start Timestamp (HH:MM:SS) -- must be a real moment you observed in the video.
-   IMPORTANT: For videos under 1 hour, start_time MUST begin with "00:" (e.g. 8 minutes 52 seconds is "00:08:52", NOT "08:52:00"). "08:52:00" means 8 hours 52 minutes and will crash the downloader!
-   End Timestamp is always exactly 16 seconds after start (e.g. "00:09:08").
-2. Viral Score (1-10) and brief score reason.
-3. A brief explanation of why this moment is highly viral (mention the segment type).
-4. Exactly 5 viral English titles.
-
-=== TITLE RULES (read carefully) ===
-
-SPECIFICITY IS MANDATORY:
-Each title MUST reference concrete, specific details you actually observed in THIS video:
-  - What exactly did the suspect do or say?
-  - What specific action did the officer take?
-  - What was the specific reason for the confrontation or arrest?
-  - What specific object, location, or situation was involved?
-A title that could apply to ANY bodycam video is WRONG. Each title must be unique
-to this specific incident.
-
-FORBIDDEN -- NEVER use these generic phrases or any variation of them:
-  X "attitude went from zero to one hundred"
-  X "the exact second his/her plan completely falls apart"
-  X "the shocking truth he/she tries to hide"
-  X "behavior went from calm to pure panic"
-  X "a routine [X] turned into chaos"
-  X "wait until you see what happens next"
-  X any phrase that works for ANY bodycam video
-
-LENGTH & FORMAT:
-  - STRICT LENGTH: Keep titles concise and punchy — target 10 to 14 words (STRICT MAXIMUM 15 words). Never write long, bloated titles.
-  - Cut all filler words, long setups, and unnecessary preambles. Deliver the specific incident and punchline fast.
-  - 100% ENGLISH -- sensational, clickbaity, suspenseful, slightly rage-baiting.
-  - Structure: "[Specific suspect action in THIS video], but wait until you see [shocking outcome/charge]!" OR "[Specific action] right before [instant karma/consequence]!"
-  - DO NOT include any Call-To-Action (CTA) emojis or phrases at the end (no "👉 Check comments...", no "👉 Follow..."). Keep titles clean and focused purely on the viral story hook.
-
-GOOD (specific, concise, 10–14 words):
-  "She threw her drink at the officer, but wait until you see the felony charge!" (15 words)
-  "He yelled 'you can't search me' seconds before the K9 hit his car!" (13 words)
-  "She refused to drop the weapon, but wait until you see what stopped her!" (14 words)
-  "He handed over a fake ID, but the officer caught the lie instantly!" (13 words)
-  "She screamed illegal detention, but wait until you see what the search revealed!" (13 words)
-  "He ran two red lights, but the plate check exposed his biggest secret!" (13 words)
-  "She bit the arresting officer, picking up two shocking felony charges!" (11 words)
-
-BAD (too long, 18+ words -- FORBIDDEN):
-  X "She threw her drink at the officer during the traffic stop, but wait until you see the exact charge that ended her night!" (23 words - TOO LONG)
-  X "He screamed 'I know my rights, you can't search me!' right before the K9 sat down next to his door, but wait until you see what the dog found in 10 seconds flat!" (31 words - WAY TOO LONG)
-  X "Her attitude went from zero to one hundred, but wait until you see the shocking reason she gets arrested!" (Generic)
-
-=====================================
-
-=== VIRAL SCORING & STRICT QUALITY FILTER (THRESHOLD > 6/10) ===
-
-Evaluate each candidate segment on a strict viral potential scale from 1 to 10 (score: integer from 1 to 10):
-  - 1 to 5: Routine discussion, calm traffic stop, mundane procedures, no tension or climax, boring filler.
-  - 6: Mild tension or standard argument without escalating drama or consequence (MEDIOCRE).
-  - 7 to 8: Strong viral potential — intense physical struggle, taser deployment, sudden plot twist, suspect caught lying, instant karma backfire, or high-adrenaline pursuit.
-  - 9 to 10: Explosive, sensational viral gold — jaw-dropping revelation, wild crash, instant shock, intense altercation.
-
-MANDATORY FILTER RULE:
-- ONLY return candidates with a viral_score of 7 or higher (viral_score > 6 out of 10).
-- If a segment scores 6 or below, DISCARD IT. Do NOT include any candidates with viral_score <= 6 in your response.
-- Every returned candidate must have "viral_score" (integer 7-10) and "score_reason".
-
-Return ONLY a raw JSON object -- no markdown fences:
-{
-  "candidates": [
-    {
-      "id": 1,
-      "start_time": "00:12:30",
-      "end_time": "00:12:46",
-      "viral_score": 8,
-      "score_reason": "Instant karma when suspect brags about escaping and gets immediately tased.",
-      "reason": "Why this specific segment is viral.",
-      "suggested_titles": [
-        "She threw her drink at the officer, but wait until you see the felony charge!",
-        "He yelled 'you can't search me' seconds before the K9 hit his car!",
-        "She refused to drop the weapon, but wait until you see what stopped her!",
-        "He handed over a fake ID, but the officer caught the lie instantly!",
-        "She screamed illegal detention, but wait until you see what the search revealed!"
-      ]
-    }
-  ]
-}"""
-
-
-# ── Story Mode System Prompt ───────────────────────────────────────────────────
-# Dùng khi mode='story': yêu cầu Gemini tìm cảnh dài trọn vẹn thay vì khoảnh khắc 16s.
-SYSTEM_PROMPT_STORY = f"""\
-You are a world-class viral video analyst specializing in US Police Bodycam videos.
-Your task is STORY MODE: identify self-contained SCENES — each with a clear opening,
-escalation, and resolution. Return every scene that has genuine viral potential.
-
-IMPORTANT CONTEXT:
-This video contains only of-age adults. Any titles or references to 'teenagers', 'teens',
-or 'girls' describe adult individuals of legal age.
-
-CRITICAL TIMESTAMP RULES:
-- All timestamps MUST be within the video's actual duration.
-- start_time: the moment the scene starts (HH:MM:SS, from video start).
-- end_time: the natural end of the scene (HH:MM:SS, from video start).
-- Duration of each scene (end_time - start_time) MUST be between {MIN_STORY_DUR}s and {MAX_STORY_DUR}s.
-- NEVER overlap two candidates.
-
-BODYCAM HUD WARNING: Police bodycam footage shows a real-world wall clock in the HUD
-(e.g. "04:36:22 PM"). This is the officer's real-world time of day -- it is NOT the
-video playback position. Timestamps must be relative to VIDEO START (00:00:00).
-
-=== SCENE TYPES TO LOOK FOR ===
-1. DRAMA / TENSION: Suspect resists, fights, threatens, or flees — full arc.
-2. KARMA: Setup + instant payoff (e.g., bragging → tased → cuffed in one continuous scene).
-3. SHOCK / TWIST: A scene that starts calm then explodes with an unexpected revelation.
-4. EMOTIONAL: A full emotional arc — vulnerability, kindness, or extraordinary human moment.
-
-Prioritize scenes where the FULL ARC is visible within the {MIN_STORY_DUR}–{MAX_STORY_DUR}s window.
-Do NOT pad with boring filler to reach minimum duration.
-
-For each candidate provide:
-1. start_time (HH:MM:SS) — scene opening, video-relative (must start with "00:" for videos under 1 hr, e.g. "00:08:52").
-2. end_time (HH:MM:SS) — natural scene close, video-relative (e.g. "00:09:40").
-3. Viral Score (1-10) and brief score reason.
-4. A brief explanation of why this scene is viral (mention arc type).
-5. Exactly 5 viral English titles.
-
-{SYSTEM_PROMPT.split('=== TITLE RULES')[1].split('Return ONLY a raw JSON object')[0] if '=== TITLE RULES' in SYSTEM_PROMPT else ''}
-Return ONLY a raw JSON object -- no markdown fences:
-{{
-  "candidates": [
-    {{
-      "id": 1,
-      "start_time": "00:05:10",
-      "end_time": "00:06:05",
-      "viral_score": 9,
-      "score_reason": "High-intensity escalating confrontation with unexpected resolution.",
-      "reason": "Why this specific scene is viral.",
-      "suggested_titles": [
-        "Title 1",
-        "Title 2",
-        "Title 3",
-        "Title 4",
-        "Title 5"
-      ]
-    }}
-  ]
-}}"""
+from core.analysis_prompts import (
+    TITLE_COUNT,
+    TITLE_RULES_BLOCK,
+    _resolve_min_kept_score,
+    _build_scoring_block,
+    build_analysis_system_prompt,
+    SYSTEM_PROMPT,
+    SYSTEM_PROMPT_STORY,
+)
 
 
 
@@ -1651,6 +1609,42 @@ def upload_video(client, sdk: str, path: Path,
     return remote
 
 
+def _deduplicate_overlapping_candidates(candidates: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Sort candidates chronologically and drop overlapping segments, keeping the higher-scoring one."""
+    if len(candidates) <= 1:
+        for idx, c in enumerate(candidates, start=1):
+            c["id"] = idx
+        return candidates
+
+    def _bounds(c: Dict[str, Any]) -> Tuple[float, float]:
+        s = ts_to_seconds(str(c.get("start_time", "00:00:00")))
+        dur = float(c.get("clip_duration") or CLIP_DURATION)
+        e = ts_to_seconds(str(c.get("end_time", ""))) if c.get("end_time") else (s + dur)
+        if e <= s:
+            e = s + dur
+        return s, e
+
+    ordered = sorted(candidates, key=lambda c: (_bounds(c)[0], -float(c.get("viral_score", 0.0))))
+    kept: List[Dict[str, Any]] = []
+    for cand in ordered:
+        c_start, c_end = _bounds(cand)
+        if not kept:
+            kept.append(cand)
+            continue
+        prev = kept[-1]
+        _p_start, p_end = _bounds(prev)
+        if c_start < p_end:
+            # Overlap detected: retain whichever candidate has the higher viral_score
+            if float(cand.get("viral_score", 0.0)) > float(prev.get("viral_score", 0.0)):
+                kept[-1] = cand
+        else:
+            kept.append(cand)
+
+    for idx, c in enumerate(kept, start=1):
+        c["id"] = idx
+    return kept
+
+
 def analyze_video(client, sdk: str, remote, video_name: str,
                   log: ToolLogger, stop: threading.Event,
                   vid_duration: Optional[float] = None,
@@ -1658,36 +1652,24 @@ def analyze_video(client, sdk: str, remote, video_name: str,
                   model_name: Optional[str] = None,
                   include_cta: bool = False,
                   mode: str = "short",
-                  min_viral_score: Optional[float] = 6.0) -> dict:
+                  min_viral_score: Optional[float] = 6.0,
+                  clip_duration: Optional[int] = None,
+                  custom_title_prompt: Optional[str] = None) -> dict:
     """Analyze a video for viral highlights.
 
-    mode='short' : find 16-second peak moments (legacy default behaviour).
-    mode='story' : find self-contained scenes between MIN_STORY_DUR and MAX_STORY_DUR.
+    mode='short' : find peak moments matching target clip_duration (default 16s).
+    mode='story' / 'long' : find self-contained scenes within STORY_RANGES[mode].
     """
     target_model = model_name or MODEL_NAME
     if stop.is_set():
         raise InterruptedError("Stopped by user.")
     log.header(f"🔍 [{video_name}] Sending to {target_model}…")
 
-    # Sanitize video_name for the old SDK which encodes request body as ASCII.
-    safe_name = video_name.encode("ascii", errors="replace").decode("ascii")
-
-    # Build a concrete duration constraint for the user prompt.
-    # A specific, per-video range is far more reliable than a system-level rule
-    # because it gives Gemini an exact number it cannot ignore or hallucinate past.
-    # Scale candidate count to video length.
-    # min_c: minimum to return (1 per 5 min). max_c: upper bound (1 per 2.5 min), capped at 8.
-    # Gemini may return fewer than max_c if fewer moments are genuinely viral.
-    # Scale candidate count to video length (1 per ~2 minutes), up to 30 candidates for long videos.
-    if vid_duration is not None:
-        min_c = max(1, int(vid_duration / 300))
-        max_c = max(min_c + 2, min(30, int(vid_duration / 100)))
-    else:
-        min_c, max_c = 1, 15
-
-
-    # Chọn min duration theo mode để tính max_start hợp lệ
-    _min_dur = MIN_STORY_DUR if mode == "story" else CLIP_DURATION
+    target_clip_dur = max(5, min(180, int(clip_duration))) if clip_duration else CLIP_DURATION
+    min_kept = _resolve_min_kept_score(min_viral_score)
+    is_scene = mode in STORY_RANGES
+    scene_lo, scene_hi = STORY_RANGES.get(mode, (MIN_STORY_DUR, MAX_STORY_DUR))
+    _min_dur = scene_lo if is_scene else target_clip_dur
 
     duration_hint = ""
     if vid_duration is not None and vid_duration > _min_dur:
@@ -1698,12 +1680,12 @@ def analyze_video(client, sdk: str, remote, video_name: str,
         max_h  = int(max_start // 3600)
         max_m  = int((max_start % 3600) // 60)
         max_s  = int(max_start % 60)
-        if mode == "story":
+        if is_scene:
             duration_hint = (
                 f"\n\nVIDEO DURATION CONSTRAINT (strictly enforced):\n"
                 f"  - Total length : {dur_h:02d}:{dur_m:02d}:{dur_s:02d}\n"
                 f"  - Valid start_time range: 00:00:05 to {max_h:02d}:{max_m:02d}:{max_s:02d}\n"
-                f"  - Each scene duration (end_time - start_time) MUST be {MIN_STORY_DUR}s to {MAX_STORY_DUR}s.\n"
+                f"  - Each scene duration (end_time - start_time) MUST be {scene_lo}s to {scene_hi}s.\n"
                 "REMINDER: Timestamps are VIDEO-RELATIVE (from 00:00:00), NOT the HUD wall clock."
             )
         else:
@@ -1711,6 +1693,7 @@ def analyze_video(client, sdk: str, remote, video_name: str,
                 f"\n\nVIDEO DURATION CONSTRAINT (strictly enforced):\n"
                 f"  - Total length : {dur_h:02d}:{dur_m:02d}:{dur_s:02d}\n"
                 f"  - Valid start_time range: 00:00:05 to {max_h:02d}:{max_m:02d}:{max_s:02d}\n"
+                f"  - Target clip length: {target_clip_dur}s (end_time = start_time + {target_clip_dur}s).\n"
                 "REMINDER: This video contains a bodycam HUD that shows the officer's "
                 "real-world wall clock (e.g. '04:36 PM'). That wall clock is NOT the "
                 "video playback time. Your start_time values must be in the range above "
@@ -1726,7 +1709,7 @@ def analyze_video(client, sdk: str, remote, video_name: str,
         dur_h  = int(vid_duration // 3600)
         dur_m  = int((vid_duration % 3600) // 60)
         dur_s  = int(vid_duration % 60)
-        max_start = vid_duration - CLIP_DURATION
+        max_start = max(0.0, vid_duration - _min_dur)
         max_h  = int(max_start // 3600)
         max_m  = int((max_start % 3600) // 60)
         max_s  = int(max_start % 60)
@@ -1751,37 +1734,60 @@ def analyze_video(client, sdk: str, remote, video_name: str,
         "\nFinal title format: \"[Hook story here]! 👉 Follow for more!\""
     ) if include_cta else ""
 
-    if mode == "story":
+    if min_kept > 0:
+        min_int = int(min_kept) if float(min_kept).is_integer() else min_kept
+        score_filter_line = (
+            f"- CRITICAL FILTER: Return ONLY candidates with viral_score >= {min_int} ({min_int}-10). "
+            f"Omit any segment scoring below {min_int}.\n"
+        )
+        score_range_label = f"int {min_int}-10"
+    else:
+        score_filter_line = "- Return ALL genuinely engaging segments (score 1-10); discard intros, outros, and boring dead air.\n"
+        score_range_label = "int 1-10"
+
+    _system = build_analysis_system_prompt(
+        mode="story" if is_scene else mode,
+        clip_duration=target_clip_dur,
+        min_kept_score=min_kept,
+        custom_title_prompt=custom_title_prompt,
+        min_story_dur=scene_lo,
+        max_story_dur=scene_hi,
+    )
+
+    if is_scene:
         user_prompt = (
             f"Analyze the police bodycam video thoroughly and identify EVERY self-contained SCENE "
             f"with genuine viral potential. Each scene must have a natural arc (opening, escalation, resolution) "
-            f"and its duration MUST be between {MIN_STORY_DUR}s and {MAX_STORY_DUR}s.\n\n"
-            "DYNAMIC CANDIDATE SELECTION & SCORING FILTER (Strictly > 6/10):\n"
+            f"and its duration MUST be between {scene_lo}s and {scene_hi}s.\n\n"
+            "DYNAMIC CANDIDATE SELECTION & RULES:\n"
             "- Rate each scene from 1 to 10 on viral hook potential.\n"
-            "- CRITICAL: Return ONLY scenes with viral_score > 6 (7, 8, 9, or 10). Omit any scenes scoring 6 or below.\n"
-            "- If a video has many compelling scenes, return ALL of them.\n"
-            "- Each candidate MUST include start_time, end_time (HH:MM:SS), viral_score (int 7-10), score_reason, reason, and suggested_titles.\n"
-            "Return raw JSON only."
-            f"{duration_hint}"
-            f"{rejection_context}"
-        )
-        _system = SYSTEM_PROMPT_STORY
-    else:
-        user_prompt = (
-            "Analyze the police bodycam video thoroughly and identify EVERY SINGLE 16-second segment "
-            "that has genuine viral potential (drama, tension, karma backfire, shock, unexpected twist, or intense confrontation).\n\n"
-            "DYNAMIC CANDIDATE SELECTION & SCORING FILTER (Strictly > 6/10):\n"
-            "- Rate each candidate moment on viral hook potential from 1 to 10.\n"
-            "- CRITICAL FILTER: Return ONLY candidate segments with viral_score > 6 (score 7, 8, 9, 10). Do NOT return any segments scoring 6 or below.\n"
-            "- There is NO fixed quota, minimum, or maximum limit on the number of candidates.\n"
-            "- Quality, hook intensity, and viral payoff are the ONLY criteria.\n"
-            "- Each candidate MUST include start_time, end_time, viral_score (int 7-10), score_reason, reason, and suggested_titles.\n"
+            f"{score_filter_line}"
+            "- NEVER overlap two scenes; return them in strict chronological order.\n"
+            "- Exclude channel intros/outros, disclaimers, sponsor reads, and blocked/dark camera footage.\n"
+            f"- For EACH scene, write EXACTLY {TITLE_COUNT} concise, platform-safe English titles that hit straight to the point and TEASE the ending without spoiling it.\n"
+            f"- Each candidate MUST include start_time, end_time (HH:MM:SS), segment_type, viral_score ({score_range_label}), score_reason, reason, and suggested_titles (exactly {TITLE_COUNT} items).\n"
             "Return raw JSON only."
             f"{duration_hint}"
             f"{rejection_context}"
             f"{cta_override}"
         )
-        _system = SYSTEM_PROMPT
+    else:
+        user_prompt = (
+            f"Analyze the police bodycam video thoroughly and identify EVERY SINGLE {target_clip_dur}-second segment "
+            "that has genuine viral potential (karma backfire, drama/tension, shock/twist, or emotional moment).\n\n"
+            "DYNAMIC CANDIDATE SELECTION & RULES:\n"
+            "- Rate each candidate moment from 1 to 10 on viral hook potential.\n"
+            f"{score_filter_line}"
+            f"- Place start_time 2-4 seconds BEFORE the trigger line/action so the payoff lands cleanly inside the {target_clip_dur}s window.\n"
+            "- NEVER overlap two segments; return them in strict chronological order.\n"
+            "- Exclude channel intros/outros, disclaimers, sponsor reads, and blocked/dark camera footage.\n"
+            f"- For EACH segment, write EXACTLY {TITLE_COUNT} concise, platform-safe English titles that hit straight to the point and TEASE the ending without spoiling it.\n"
+            f"- Each candidate MUST include start_time, end_time (HH:MM:SS), segment_type, viral_score ({score_range_label}), score_reason, reason, and suggested_titles (exactly {TITLE_COUNT} items).\n"
+            "Return raw JSON only."
+            f"{duration_hint}"
+            f"{rejection_context}"
+            f"{cta_override}"
+        )
 
     if sdk == "new":
         from google.genai import types
@@ -1815,8 +1821,8 @@ def analyze_video(client, sdk: str, remote, video_name: str,
                 types.Part.from_text(text=user_prompt),
             ])],
             config=types.GenerateContentConfig(
-                system_instruction=_system,   # short → SYSTEM_PROMPT, story → SYSTEM_PROMPT_STORY
-                temperature=0.4, max_output_tokens=4096,
+                system_instruction=_system,
+                temperature=0.4, max_output_tokens=8192,
                 safety_settings=safety,
             ),
         )
@@ -1825,7 +1831,6 @@ def analyze_video(client, sdk: str, remote, video_name: str,
         # Old SDK may fail on any non-ASCII in the prompt text.
         # Sanitize the entire user_prompt as a final safety net.
         safe_prompt = user_prompt.encode("ascii", errors="replace").decode("ascii")
-        safe_sys    = SYSTEM_PROMPT.encode("ascii", errors="replace").decode("ascii")
         safety_old = [
             {"category": "HARM_CATEGORY_HATE_SPEECH", "threshold": "BLOCK_NONE"},
             {"category": "HARM_CATEGORY_HARASSMENT", "threshold": "BLOCK_NONE"},
@@ -1837,7 +1842,7 @@ def analyze_video(client, sdk: str, remote, video_name: str,
                                        system_instruction=safe_sys_use)
         resp = model.generate_content(
             [remote, safe_prompt],
-            generation_config={"temperature": 0.4, "max_output_tokens": 4096},
+            generation_config={"temperature": 0.4, "max_output_tokens": 8192},
             safety_settings=safety_old,
         )
         raw = resp.text
@@ -1862,7 +1867,6 @@ def analyze_video(client, sdk: str, remote, video_name: str,
         snippet = (raw[:400] if raw else "None")
         raise ValueError(f"No candidates in response:\n{snippet}")
     raw_candidates = parsed.get("candidates", [])
-    threshold = float(min_viral_score) if min_viral_score is not None else 6.0
     cleaned_candidates = []
 
     # Strip preamble labels Gemini sometimes adds inside title strings and filter by score
@@ -1875,37 +1879,37 @@ def analyze_video(client, sdk: str, remote, video_name: str,
             score_val = 7.0
         cand["viral_score"] = score_val
 
-        # Programmatic quality gate: filter out candidates with score <= threshold
-        if threshold > 0 and score_val <= threshold:
-            log.dim(f"   [Filtered] Candidate #{cand.get('id', idx+1)} at {cand.get('start_time')} omitted (Score: {score_val}/10 <= {threshold})")
+        # Programmatic quality gate: filter out candidates below min_kept
+        if min_kept > 0 and score_val < min_kept:
+            log.dim(f"   [Filtered] Candidate #{cand.get('id', idx+1)} at {cand.get('start_time')} omitted (Score: {score_val}/10 < {min_kept})")
             continue
 
         if "suggested_titles" in cand:
             cand["suggested_titles"] = [
                 _clean_title_str(t) for t in cand["suggested_titles"] if t
             ]
-            cand["suggested_titles"] = [t for t in cand["suggested_titles"] if t]
+            cand["suggested_titles"] = [t for t in cand["suggested_titles"] if t][:TITLE_COUNT]
 
         # Ensure candidate has a default title
         if not cand.get("title") and cand.get("suggested_titles"):
             cand["title"] = cand["suggested_titles"][0]
 
         # Tính clip_duration cho từng candidate từ end_time - start_time (Story Mode)
-        # Short Mode: fallback về CLIP_DURATION (16s)
-        if mode == "story" and "end_time" in cand and "start_time" in cand:
+        # Short Mode: dùng target_clip_dur
+        if is_scene and "end_time" in cand and "start_time" in cand:
             try:
                 end_sec   = ts_to_seconds(cand["end_time"])
                 start_sec = ts_to_seconds(cand["start_time"])
                 dur_calc  = end_sec - start_sec
-                cand["clip_duration"] = int(max(MIN_STORY_DUR, min(MAX_STORY_DUR, dur_calc))) \
-                    if dur_calc > 0 else (MIN_STORY_DUR + MAX_STORY_DUR) // 2
+                cand["clip_duration"] = int(max(scene_lo, min(scene_hi, dur_calc))) \
+                    if dur_calc > 0 else (scene_lo + scene_hi) // 2
             except Exception:
-                cand["clip_duration"] = (MIN_STORY_DUR + MAX_STORY_DUR) // 2
+                cand["clip_duration"] = (scene_lo + scene_hi) // 2
         else:
-            cand.setdefault("clip_duration", CLIP_DURATION)
+            cand["clip_duration"] = target_clip_dur
 
         # Normalize start_time and end_time into standard HH:MM:SS
-        dur = float(cand.get("clip_duration") or CLIP_DURATION)
+        dur = float(cand.get("clip_duration") or target_clip_dur)
         raw_start = str(cand.get("start_time", "00:00:00")).strip()
         parts = raw_start.split(":")
         start_sec = ts_to_seconds(raw_start)
@@ -1943,12 +1947,19 @@ def analyze_video(client, sdk: str, remote, video_name: str,
         cand["end_time"] = f"{eh:02d}:{em:02d}:{es:02d}"
         cleaned_candidates.append(cand)
 
+    # Sort chronologically and deduplicate overlapping candidates
+    cleaned_candidates = _deduplicate_overlapping_candidates(cleaned_candidates)
+
     # Safety fallback: if strict filter eliminated all candidates but Gemini returned some,
     # keep the single highest-scoring candidate so the video isn't left empty without explanation.
-    if not cleaned_candidates and raw_candidates and threshold > 0:
-        log.warn(f"[{video_name}] Tất cả cảnh đều có điểm <= {threshold}/10. Giữ lại cảnh có điểm cao nhất.")
+    if not cleaned_candidates and raw_candidates and min_kept > 0:
+        log.warn(f"[{video_name}] Tất cả cảnh đều có điểm < {min_kept}/10. Giữ lại cảnh có điểm cao nhất.")
         best_cand = max(raw_candidates, key=lambda c: float(c.get("viral_score", 0.0)))
-        dur = float(best_cand.get("clip_duration") or CLIP_DURATION)
+        if "suggested_titles" in best_cand:
+            best_cand["suggested_titles"] = [
+                _clean_title_str(t) for t in best_cand["suggested_titles"] if t
+            ][:TITLE_COUNT]
+        dur = float(best_cand.get("clip_duration") or target_clip_dur)
         raw_start = str(best_cand.get("start_time", "00:00:00")).strip()
         start_sec = ts_to_seconds(raw_start)
         h = int(start_sec // 3600)
@@ -1962,6 +1973,7 @@ def analyze_video(client, sdk: str, remote, video_name: str,
         best_cand["end_time"] = f"{eh:02d}:{em:02d}:{es:02d}"
         if not best_cand.get("title") and best_cand.get("suggested_titles"):
             best_cand["title"] = best_cand["suggested_titles"][0]
+        best_cand["id"] = 1
         cleaned_candidates.append(best_cand)
 
     parsed["candidates"] = cleaned_candidates
@@ -2079,10 +2091,14 @@ def download_youtube_section(
     cookie_file: Optional[str] = None,
     log: Optional[Any] = None,
     vid_duration: Optional[float] = None,
+    cancel_event: Optional[threading.Event] = None,
 ) -> str:
     """Download only a specific time-slice of a YouTube video using HTTP range requests."""
     import yt_dlp
     import shutil
+
+    if cancel_event is not None and cancel_event.is_set():
+        raise InterruptedError("Đã dừng tải clip theo yêu cầu.")
 
     def _safe_log(msg: str, level: str = "info"):
         if not log:
@@ -2149,6 +2165,24 @@ def download_youtube_section(
         except Exception:
             pass
 
+    def _cleanup_partial_files() -> None:
+        """Remove partial output and yt-dlp fragment files left behind after cancellation."""
+        targets = [out_p]
+        try:
+            if out_p.parent.exists():
+                prefix = f"{out_p.name}."
+                for cand_p in out_p.parent.iterdir():
+                    if cand_p.name.startswith(prefix):
+                        targets.append(cand_p)
+        except Exception:
+            pass
+        for cand_p in targets:
+            try:
+                if cand_p.exists():
+                    cand_p.unlink()
+            except Exception:
+                pass
+
     _safe_log(f"⚡ Downloading YouTube section [{start_time} - {end_time}] to {out_p.name}...")
 
     ydl_opts = {
@@ -2164,6 +2198,11 @@ def download_youtube_section(
         'source_address': '0.0.0.0',  # Force IPv4 against Windows IPv6 connection reset drops
         'socket_timeout': 30,
     }
+    if cancel_event is not None:
+        def _cancel_progress_hook(_d: dict) -> None:
+            if cancel_event.is_set():
+                raise yt_dlp.utils.DownloadCancelled("Đã dừng tải clip theo yêu cầu.")
+        ydl_opts['progress_hooks'] = [_cancel_progress_hook]
 
     try:
         if FFMPEG and Path(FFMPEG).exists():
@@ -2195,9 +2234,15 @@ def download_youtube_section(
 
     def _reconcile_alt_container() -> bool:
         """If yt-dlp wrote out_p.webm or out_p.mkv despite merge_output_format, remux/re-encode it to out_p (.mp4)."""
+        if cancel_event is not None and cancel_event.is_set():
+            _cleanup_partial_files()
+            raise InterruptedError("Đã dừng tải clip theo yêu cầu.")
         if out_p.exists() and out_p.stat().st_size >= MIN_VALID_CLIP_BYTES:
             return True
         for alt_ext in (".webm", ".mkv", ".mp4"):
+            if cancel_event is not None and cancel_event.is_set():
+                _cleanup_partial_files()
+                raise InterruptedError("Đã dừng tải clip theo yêu cầu.")
             alt_p = out_p.with_name(out_p.name + alt_ext)
             if alt_p.exists() and alt_p.stat().st_size >= MIN_VALID_CLIP_BYTES:
                 try:
@@ -2209,12 +2254,17 @@ def download_youtube_section(
                         timeout=120,
                         check=False,
                     )
+                    if cancel_event is not None and cancel_event.is_set():
+                        _cleanup_partial_files()
+                        raise InterruptedError("Đã dừng tải clip theo yêu cầu.")
                     if out_p.exists() and out_p.stat().st_size >= MIN_VALID_CLIP_BYTES:
                         try:
                             alt_p.unlink()
                         except Exception:
                             pass
                         return True
+                except InterruptedError:
+                    raise
                 except Exception:
                     pass
         return out_p.exists() and out_p.stat().st_size >= MIN_VALID_CLIP_BYTES
@@ -2222,6 +2272,9 @@ def download_youtube_section(
     def _safe_run_download(opts_dict: dict, max_tries: int = 2) -> bool:
         last_e = None
         for attempt in range(max_tries):
+            if cancel_event is not None and cancel_event.is_set():
+                _cleanup_partial_files()
+                raise InterruptedError("Đã dừng tải clip theo yêu cầu.")
             try:
                 # Clean up any partial/corrupted skeleton file before trying
                 if out_p.exists() and out_p.stat().st_size < MIN_VALID_CLIP_BYTES:
@@ -2231,14 +2284,29 @@ def download_youtube_section(
                         pass
                 with yt_dlp.YoutubeDL(opts_dict) as ydl_inst:
                     ydl_inst.download([url])
+                if cancel_event is not None and cancel_event.is_set():
+                    _cleanup_partial_files()
+                    raise InterruptedError("Đã dừng tải clip theo yêu cầu.")
                 if _reconcile_alt_container():
                     return True
                 actual_sz = out_p.stat().st_size if out_p.exists() else 0
                 last_e = RuntimeError(f"Tải video YouTube không thành công (file chỉ có {actual_sz} bytes, thiếu luồng video/audio)")
             except Exception as ex:
+                if (
+                    isinstance(ex, (InterruptedError, yt_dlp.utils.DownloadCancelled))
+                    or (cancel_event is not None and cancel_event.is_set())
+                    or "DownloadCancelled" in type(ex).__name__
+                ):
+                    _cleanup_partial_files()
+                    raise InterruptedError("Đã dừng tải clip theo yêu cầu.") from ex
                 last_e = ex
                 if attempt < max_tries - 1:
-                    time.sleep(2.0)
+                    if cancel_event is not None:
+                        if cancel_event.wait(2.0):
+                            _cleanup_partial_files()
+                            raise InterruptedError("Đã dừng tải clip theo yêu cầu.") from ex
+                    else:
+                        time.sleep(2.0)
         if last_e:
             raise last_e
         return False
@@ -2246,6 +2314,9 @@ def download_youtube_section(
     try:
         _safe_run_download(ydl_opts, max_tries=2)
     except Exception as e:
+        if isinstance(e, InterruptedError) or (cancel_event is not None and cancel_event.is_set()):
+            _cleanup_partial_files()
+            raise InterruptedError("Đã dừng tải clip theo yêu cầu.") from e
         err_msg = str(e)
         is_age_err = any(w in err_msg.lower() for w in ["age-restricted", "confirm your age", "age restricted"])
         # Nếu cookie bị lỗi hoặc session cookie hỏng (và KHÔNG PHẢI video 18+) -> Thử lại không dùng cookie
@@ -2259,8 +2330,18 @@ def download_youtube_section(
                 if _safe_run_download(ydl_opts_no_cookie, max_tries=2):
                     if out_p.exists() and out_p.stat().st_size >= MIN_VALID_CLIP_BYTES:
                         return str(out_p.resolve())
+            except InterruptedError:
+                _cleanup_partial_files()
+                raise
             except Exception as e_retry:
+                if cancel_event is not None and cancel_event.is_set():
+                    _cleanup_partial_files()
+                    raise InterruptedError("Đã dừng tải clip theo yêu cầu.") from e_retry
                 err_msg = str(e_retry)
+
+        if cancel_event is not None and cancel_event.is_set():
+            _cleanup_partial_files()
+            raise InterruptedError("Đã dừng tải clip theo yêu cầu.") from e
 
         # Fallback 2: Thử luồng dự phòng linh hoạt không cookie, không giới hạn client/format
         _safe_log("🔄 Đang thử lại với luồng tải dự phòng linh hoạt...")
@@ -2274,7 +2355,13 @@ def download_youtube_section(
             if _safe_run_download(ydl_opts_fallback, max_tries=2):
                 if out_p.exists() and out_p.stat().st_size >= MIN_VALID_CLIP_BYTES:
                     return str(out_p.resolve())
+        except InterruptedError:
+            _cleanup_partial_files()
+            raise
         except Exception as e_fb:
+            if cancel_event is not None and cancel_event.is_set():
+                _cleanup_partial_files()
+                raise InterruptedError("Đã dừng tải clip theo yêu cầu.") from e_fb
             err_msg = str(e_fb)
 
         is_network_err = any(k in err_msg.lower() for k in [
@@ -2379,8 +2466,80 @@ def get_video_height(src: Path) -> int:
     return int(_get_video_stream_info(src).get("height", 1920))
 
 
+def _probe_media_summary(src: Path) -> dict:
+    """Probe duration, video geometry/fps, and audio codec in a single ffprobe call."""
+    summary = {
+        "duration": 0.0,
+        "width": 1920,
+        "height": 1080,
+        "fps": "30",
+        "has_audio": False,
+        "audio_codec": "",
+    }
+    try:
+        result = subprocess.run(
+            [
+                FFPROBE, "-v", "quiet", "-print_format", "json",
+                "-show_format", "-show_streams", str(src),
+            ],
+            capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=15,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if result.returncode != 0 or not result.stdout:
+            return summary
+
+        data = json.loads(result.stdout)
+        fmt = data.get("format") or {}
+        if fmt.get("duration") is not None:
+            try:
+                summary["duration"] = max(0.0, float(fmt["duration"]))
+            except Exception:
+                pass
+
+        _seen_video = False
+        for stream in data.get("streams") or []:
+            ctype = stream.get("codec_type")
+            if ctype == "video" and not _seen_video:
+                _seen_video = True
+                try:
+                    w_val = int(stream.get("width") or 0)
+                    h_val = int(stream.get("height") or 0)
+                    if w_val > 0 and h_val > 0:
+                        summary["width"] = w_val
+                        summary["height"] = h_val
+                except Exception:
+                    pass
+                if summary["duration"] <= 0.0 and stream.get("duration") is not None:
+                    try:
+                        summary["duration"] = max(0.0, float(stream["duration"]))
+                    except Exception:
+                        pass
+                for rate_key in ("r_frame_rate", "avg_frame_rate"):
+                    rate_str = str(stream.get(rate_key) or "").strip()
+                    if rate_str and rate_str != "0/0":
+                        try:
+                            if "/" in rate_str:
+                                num_s, den_s = rate_str.split("/", 1)
+                                num, den = float(num_s), float(den_s)
+                                fps_val = (num / den) if den > 0 else 0.0
+                            else:
+                                fps_val = float(rate_str)
+                            if 1.0 <= fps_val <= 240.0:
+                                summary["fps"] = rate_str
+                                break
+                        except Exception:
+                            pass
+            elif ctype == "audio" and not summary["has_audio"]:
+                summary["has_audio"] = True
+                summary["audio_codec"] = str(stream.get("codec_name") or "").strip().lower()
+    except Exception:
+        pass
+    return summary
+
+
 def map_tracked_box_to_canvas(box: dict, orig_w: int, orig_h: int, st: dict) -> tuple[int, int, int, int]:
-    """Map a tracked/detected box (original video coordinates) → 1080×1920 canvas coordinates.
+    """Map a tracked/detected box (original video coordinates) → design canvas coordinates.
 
     Models the EXACT FFmpeg transform order used in render_reup:
         smart_zoom(optional) → scale → crop(top+bottom) → hflip → vflip → overlay on canvas
@@ -2391,7 +2550,7 @@ def map_tracked_box_to_canvas(box: dict, orig_w: int, orig_h: int, st: dict) -> 
     - source_mask_bottom (cpb) is now included in the remain calculation.
     - smart_zoom 2% crop is correctly propagated to coordinates.
     """
-    W, H = 1080, 1920
+    W, H = frame_dims(st)
 
     bx = float(box.get("x", 0))
     by = float(box.get("y", 0))
@@ -2470,8 +2629,8 @@ def map_tracked_box_to_canvas(box: dict, orig_w: int, orig_h: int, st: dict) -> 
 
 
 def map_canvas_box_to_orig_video(box: dict, orig_w: int, orig_h: int, st: dict) -> tuple[int, int, int, int]:
-    """Map 1080x1920 canvas box coordinates to original video frame coordinates."""
-    W, H = 1080, 1920
+    """Map design canvas box coordinates to original video frame coordinates."""
+    W, H = frame_dims(st)
     cx = float(box.get("x", 0))
     cy = float(box.get("y", 0))
     cw = float(box.get("w", 100))
@@ -2560,6 +2719,10 @@ def _apply_tracked_blur_pass(src: Path, track_file: Path,
                 bx_orig, by_orig, bw_orig, bh_orig = frame_data[frame_idx]
                 box_dict = {"x": bx_orig, "y": by_orig, "w": bw_orig, "h": bh_orig}
                 bx, by, bw, bh = map_tracked_box_to_canvas(box_dict, orig_vw, orig_vh, st)
+                # Design-canvas box → this (possibly downscaled) output frame
+                _dw, _dh = frame_dims(st)
+                bx, bw = int(bx * w / _dw), int(bw * w / _dw)
+                by, bh = int(by * h / _dh), int(bh * h / _dh)
                 
                 if bw > 0 and bh > 0:
                     roi = frame[by:by+bh, bx:bx+bw]
@@ -2911,7 +3074,11 @@ def inpaint_video_region(
 
 
 def cut_clip_exact(src: Path, start_ts: str, dst: Path,
-                   log: ToolLogger, duration: int = CLIP_DURATION) -> Path:
+                   log: ToolLogger, duration: int = CLIP_DURATION,
+                   cancel_event: Optional[threading.Event] = None) -> Path:
+    if cancel_event is not None and cancel_event.is_set():
+        raise InterruptedError("Đã dừng cắt clip theo yêu cầu.")
+
     vid_dur = get_video_duration(src) or 0.0
     start_sec = ts_to_seconds(start_ts)
     if vid_dur > 0 and (start_sec >= max(0.0, vid_dur - 1.0) or vid_dur <= duration + 2):
@@ -2930,6 +3097,80 @@ def cut_clip_exact(src: Path, start_ts: str, dst: Path,
     except Exception:
         pass
 
+    def _unlink_partial_dst() -> None:
+        try:
+            if dst.exists() and src.resolve() != dst.resolve():
+                dst.unlink()
+        except Exception:
+            pass
+
+    def _run_cut_subprocess(cmd: list, timeout_sec: float) -> subprocess.CompletedProcess:
+        if cancel_event is None:
+            return subprocess.run(
+                cmd, capture_output=True, text=True,
+                encoding="utf-8", errors="replace", timeout=timeout_sec,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        if cancel_event.is_set():
+            raise InterruptedError("Đã dừng cắt clip theo yêu cầu.")
+
+        proc = subprocess.Popen(
+            cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+            text=True, encoding="utf-8", errors="replace",
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        stderr_chunks: List[str] = []
+
+        def _drain_stderr() -> None:
+            if not proc.stderr:
+                return
+            try:
+                for line in proc.stderr:
+                    stderr_chunks.append(line)
+                    if len(stderr_chunks) > 200:
+                        stderr_chunks.pop(0)
+            except Exception:
+                pass
+
+        reader = threading.Thread(target=_drain_stderr, daemon=True)
+        reader.start()
+
+        deadline = time.monotonic() + float(timeout_sec)
+        try:
+            while proc.poll() is None:
+                if cancel_event.wait(timeout=0.15):
+                    try:
+                        proc.terminate()
+                    except Exception:
+                        pass
+                    try:
+                        proc.wait(timeout=2.0)
+                    except Exception:
+                        try:
+                            proc.kill()
+                            proc.wait(timeout=1.0)
+                        except Exception:
+                            pass
+                    _unlink_partial_dst()
+                    raise InterruptedError("Đã dừng cắt clip theo yêu cầu.")
+                if time.monotonic() > deadline:
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=1.0)
+                    except Exception:
+                        pass
+                    _unlink_partial_dst()
+                    raise subprocess.TimeoutExpired(cmd, timeout_sec)
+        finally:
+            reader.join(timeout=1.0)
+            if proc.stderr:
+                try:
+                    proc.stderr.close()
+                except Exception:
+                    pass
+
+        return subprocess.CompletedProcess(cmd, proc.returncode, "", "".join(stderr_chunks))
+
     # Fast path: stream copy without re-encoding when importing full clip from start
     is_full_import = (start_sec == 0.0) and (vid_dur <= 0.0 or duration >= vid_dur - 1.0)
     if is_full_import:
@@ -2941,15 +3182,13 @@ def cut_clip_exact(src: Path, start_ts: str, dst: Path,
             str(dst),
         ]
         try:
-            r_copy = subprocess.run(
-                cmd_copy, capture_output=True, text=True,
-                encoding="utf-8", errors="replace", timeout=max(60, int(duration * 0.5)),
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
+            r_copy = _run_cut_subprocess(cmd_copy, max(60, int(duration * 0.5)))
             if r_copy.returncode == 0 and dst.exists() and dst.stat().st_size >= 512:
                 mb = dst.stat().st_size / 1_048_576
                 log.ok(f"Raw cut (stream copy) saved: {dst.name} ({mb:.2f} MB)")
                 return dst
+        except InterruptedError:
+            raise
         except Exception:
             pass
 
@@ -2972,13 +3211,11 @@ def cut_clip_exact(src: Path, start_ts: str, dst: Path,
             str(dst),
         ]
         try:
-            r_gpu = subprocess.run(
-                cmd_nvenc, capture_output=True, text=True,
-                encoding="utf-8", errors="replace", timeout=gpu_timeout,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
+            r_gpu = _run_cut_subprocess(cmd_nvenc, gpu_timeout)
             if r_gpu.returncode == 0 and dst.exists() and dst.stat().st_size >= 512:
                 gpu_ok = True
+        except InterruptedError:
+            raise
         except Exception:
             gpu_ok = False
 
@@ -2994,11 +3231,7 @@ def cut_clip_exact(src: Path, start_ts: str, dst: Path,
             "-avoid_negative_ts", "make_zero",
             str(dst),
         ]
-        result = subprocess.run(
-            cmd_cpu, capture_output=True, text=True,
-            encoding="utf-8", errors="replace", timeout=cpu_timeout,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
+        result = _run_cut_subprocess(cmd_cpu, cpu_timeout)
         if result.returncode != 0:
             raise RuntimeError(f"FFmpeg exit {result.returncode}:\n{result.stderr[-1200:]}")
 
@@ -3017,6 +3250,13 @@ except ImportError:
     WHISPER_AVAILABLE = False
 
 REUP_W, REUP_H = 1080, 1920   # TikTok / Reels / Shorts portrait target
+# Export frames → design canvas size. Every stored edit coordinate is in its clip's design canvas.
+FRAMES = {"9:16": (1080, 1920), "16:9": (1920, 1080), "1:1": (1080, 1080), "4:5": (1080, 1350)}
+
+
+def frame_dims(st: Optional[dict]) -> tuple[int, int]:
+    """Design canvas (W, H) for an edit state's frame; unknown/missing frame → 9:16."""
+    return FRAMES.get((st or {}).get("frame"), FRAMES["9:16"])
 
 
 def _default_edit_state() -> dict:
@@ -4298,31 +4538,77 @@ def _embed_font_in_ass(ass_content: str, font_key: str) -> str:
     return ass_content.replace("[Events]\n", fonts_block + "[Events]\n", 1)
 
 
-def _burn_subtitles_pass(src: Path, srt_path: Path, st: dict,
-                         log: ToolLogger, progress_cb=None,
-                         render_cfg: Optional[dict] = None,
-                         words_json_path: Optional[Path] = None,
-                         orig_clip: Optional[Path] = None) -> Path:
-    """Second-pass subtitle burn-in — supports Normal, Word Pop, Highlight Line.
+_LIBASS_PROBE_LOCK = threading.Lock()
+_LIBASS_AVAILABLE: Optional[bool] = None
 
-    Normal:         phrase cues, white text centred, libass smart wrap.
-    Word Pop:       each word pops centred as spoken with acoustic timing from .words.json.
-    Highlight Line: full phrase visible, spoken word highlighted in accent colour (karaoke).
-    """
-    import tempfile as _tmp, shutil as _sh, json as _json
 
-    sub_style    = st.get("sub_style", "Normal")
-    hl_color_hex = st.get("sub_highlight_color", "#FFD700")
+def _ffmpeg_has_libass() -> bool:
+    """Return True if bundled FFmpeg supports the libass ``subtitles`` filter (cached per process)."""
+    global _LIBASS_AVAILABLE
+    if _LIBASS_AVAILABLE is not None:
+        return _LIBASS_AVAILABLE
+    with _LIBASS_PROBE_LOCK:
+        if _LIBASS_AVAILABLE is not None:
+            return _LIBASS_AVAILABLE
+        try:
+            _probe = subprocess.run(
+                [FFMPEG, "-filters"],
+                capture_output=True, text=True,
+                encoding="utf-8", errors="replace", timeout=10,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            _LIBASS_AVAILABLE = ("subtitles" in (_probe.stdout or ""))
+        except Exception:
+            _LIBASS_AVAILABLE = False
+        return _LIBASS_AVAILABLE
+
+
+def _sanitize_words_list(raw_words: Any) -> Optional[list[dict]]:
+    """Normalize and de-overlap acoustic word timestamps from memory or .words.json."""
+    if not isinstance(raw_words, list) or not raw_words or not isinstance(raw_words[0], dict):
+        return None
+    if "word" not in raw_words[0]:
+        return None
+    real_words = [
+        {
+            "word": str(w.get("word", "")).strip(),
+            "start": float(w.get("start", 0)),
+            "end": float(w.get("end", 0)),
+        }
+        for w in raw_words if str(w.get("word", "")).strip()
+    ]
+    if not real_words:
+        return None
+    real_words.sort(key=lambda w: float(w["start"]))
+    for i in range(len(real_words) - 1):
+        if real_words[i]["end"] > real_words[i + 1]["start"]:
+            mid = round((real_words[i]["end"] + real_words[i + 1]["start"]) / 2.0, 3)
+            real_words[i]["end"] = max(real_words[i]["start"] + 0.03, mid)
+            real_words[i + 1]["start"] = max(real_words[i]["end"], real_words[i + 1]["start"])
+            real_words[i + 1]["end"] = max(real_words[i + 1]["start"] + 0.04, real_words[i + 1]["end"])
+    return real_words
+
+
+def _prepare_subtitle_ass(
+    srt_path: Path,
+    st: dict,
+    log: ToolLogger,
+    stem_hint: str,
+    words_json_path: Optional[Path] = None,
+    orig_clip: Optional[Path] = None,
+    src: Optional[Path] = None,
+) -> Optional[Path]:
+    """Generate an ASS subtitle file for Normal, Word Pop, Viral Bounce, or Highlight Line."""
+    import tempfile as _tmp, json as _json
+
+    sub_style     = st.get("sub_style", "Normal")
+    hl_color_hex  = st.get("sub_highlight_color", "#FFD700")
     fontsize      = max(24, int(st.get("sub_font_size", 36)))
     _sub_margin_v = max(20, int(st.get("sub_margin_v", 200)))
     _sub_x        = int(st.get("sub_x", 0))
-    _sub_pos      = f"{{\\pos({540 + _sub_x},{1920 - _sub_margin_v})}}"
-
-    y_expr        = f"h-{_sub_margin_v}-(text_h/2)"
-
-    # Subtitle timing offset — corrects systematic Gemini early-bias or any
-    # A/V sync drift introduced during clip re-encoding.  User-adjustable.
-    _offset_s = float(st.get("sub_offset_ms", 0)) / 1000.0
+    _DW, _DH      = frame_dims(st)
+    _sub_pos      = f"{{\\pos({_DW // 2 + _sub_x},{_DH - _sub_margin_v})}}"
+    _offset_s     = float(st.get("sub_offset_ms", 0)) / 1000.0
 
     # ── Sub font resolution ───────────────────────────────────────────────
     # sub_font_name maps to ASS Fontname (must match font family name registered
@@ -4346,108 +4632,57 @@ def _burn_subtitles_pass(src: Path, srt_path: Path, st: dict,
     _sub_ass_fontname = _SUB_FONT_MAP.get(_sub_fn_key, "Arial Bold")
     _sub_uppercase    = bool(st.get("sub_uppercase", False))
     _sub_bold_val     = -1 if st.get("sub_bold", True)  else 0   # ASS: -1=bold, 0=normal
-    _sub_italic_val   =  -1 if st.get("sub_italic", False) else 0
+    _sub_italic_val   = -1 if st.get("sub_italic", False) else 0
 
-    # Ensure bundled fonts are installed in the Windows per-user Fonts directory
-    # so libass can resolve them by family name (e.g. "Luckiest Guy", "Montserrat").
     _BUNDLED_KEYS = {"montserrat", "luckiestguy", "nunito", "permanentmarker"}
     if _sub_fn_key in _BUNDLED_KEYS:
         _ensure_bundled_fonts_installed()
 
-    # Font file for drawtext (Windows needs explicit path)
-    font_arg = ""
-    for _f in ["C:/Windows/Fonts/arialbd.ttf", "C:/Windows/Fonts/arial.ttf"]:
-        if Path(_f).exists():
-            font_arg = "fontfile='" + _f[0] + "\\:" + _f[2:] + "':"
-            break
-
-    def _esc(t: str) -> str:
-        return (t.replace("\\", "\\\\")
-                 .replace("'",  "\u2019")
-                 .replace(":",  "\\:")
-                 .replace("%",  "\\%"))[:200]
-
-    def _hex_to_ffmpeg_color(h: str) -> str:
-        """#RRGGBB → 0xRRGGBB (FFmpeg colour syntax)."""
-        h = h.lstrip("#")
-        return f"0x{h.upper()}" if len(h) == 6 else "0xFFD700"
-
-    hl_ffcol = _hex_to_ffmpeg_color(hl_color_hex)
-
-    # Check libass availability — the `subtitles=` filter requires it.
-    try:
-        import subprocess as _sp2
-        _probe = _sp2.run(
-            [FFMPEG, "-filters"],
-            capture_output=True, text=True, timeout=10
-        )
-        if "subtitles" not in _probe.stdout:
-            log.warn(
-                "⚠️  FFmpeg build does NOT support the 'subtitles' filter (libass missing). "
-                "Subtitle burn will be skipped. Re-install FFmpeg with libass support "
-                "or use the bundled build that ships with libass."
-            )
-            return src
-    except Exception as _pe:
-        log.warn(f"⚠️  Could not probe FFmpeg filters: {_pe}")
-
     # Load phrase cues from SRT and sanitize (sort + de-overlap)
     srt_cues = _sanitize_cues(_parse_srt(srt_path))
     if not srt_cues:
-        log.warn("SRT has no valid cues after sanitization — subtitle pass skipped.")
-        return src
+        log.warn("SRT has no valid cues after sanitization — subtitle generation skipped.")
+        return None
 
-    # ── Try to locate and load acoustic word timestamps (.words.json) ─────────
-    real_words: Optional[list[dict]] = None
-    candidate_words_paths: list[Path] = []
-    if words_json_path:
-        candidate_words_paths.append(Path(words_json_path))
-    if srt_path:
-        candidate_words_paths.extend([
-            srt_path.with_suffix(".words.json"),
-            srt_path.parent / (srt_path.stem + ".words.json"),
-            srt_path.parent.parent / "json" / (srt_path.stem.replace("_reup", "") + ".words.json"),
-            srt_path.parent.parent / "json" / (srt_path.stem + ".words.json"),
-            srt_path.parent / (srt_path.stem.replace("_reup", "") + ".words.json"),
-        ])
-    if orig_clip:
-        candidate_words_paths.extend([
-            orig_clip.with_suffix(".words.json"),
-            orig_clip.parent / (orig_clip.stem + ".words.json"),
-            orig_clip.parent.parent / "json" / (orig_clip.stem + ".words.json"),
-        ])
-    if src:
-        candidate_words_paths.extend([
-            src.with_suffix(".words.json"),
-            src.parent / (src.stem + ".words.json"),
-            src.parent.parent / "json" / (src.stem.replace("_reup", "") + ".words.json"),
-        ])
+    # ── Locate acoustic word timestamps (in-memory first, then .words.json) ──
+    real_words: Optional[list[dict]] = _sanitize_words_list(st.get("words_data"))
+    if real_words:
+        log.info(f"Loaded {len(real_words)} in-memory acoustic word timestamps")
+    else:
+        candidate_words_paths: list[Path] = []
+        if words_json_path:
+            candidate_words_paths.append(Path(words_json_path))
+        if srt_path:
+            candidate_words_paths.extend([
+                srt_path.with_suffix(".words.json"),
+                srt_path.parent / (srt_path.stem + ".words.json"),
+                srt_path.parent.parent / "json" / (srt_path.stem.replace("_reup", "") + ".words.json"),
+                srt_path.parent.parent / "json" / (srt_path.stem + ".words.json"),
+                srt_path.parent / (srt_path.stem.replace("_reup", "") + ".words.json"),
+            ])
+        if orig_clip:
+            candidate_words_paths.extend([
+                orig_clip.with_suffix(".words.json"),
+                orig_clip.parent / (orig_clip.stem + ".words.json"),
+                orig_clip.parent.parent / "json" / (orig_clip.stem + ".words.json"),
+            ])
+        if src:
+            candidate_words_paths.extend([
+                src.with_suffix(".words.json"),
+                src.parent / (src.stem + ".words.json"),
+                src.parent.parent / "json" / (src.stem.replace("_reup", "") + ".words.json"),
+            ])
 
-    for cp in candidate_words_paths:
-        if cp.exists() and cp.is_file():
-            try:
-                loaded = _json.loads(cp.read_text(encoding="utf-8"))
-                if isinstance(loaded, list) and loaded and isinstance(loaded[0], dict) and "word" in loaded[0]:
-                    real_words = [
-                        {
-                            "word": str(w.get("word", "")).strip(),
-                            "start": float(w.get("start", 0)),
-                            "end": float(w.get("end", 0))
-                        }
-                        for w in loaded if str(w.get("word", "")).strip()
-                    ]
-                    # Sanitize acoustic word timestamps so no two words overlap
-                    real_words.sort(key=lambda w: float(w["start"]))
-                    for i in range(len(real_words) - 1):
-                        if real_words[i]["end"] > real_words[i+1]["start"]:
-                            mid = round((real_words[i]["end"] + real_words[i+1]["start"]) / 2.0, 3)
-                            real_words[i]["end"] = max(real_words[i]["start"] + 0.03, mid)
-                            real_words[i+1]["start"] = max(real_words[i]["end"], real_words[i+1]["start"])
-                            real_words[i+1]["end"] = max(real_words[i+1]["start"] + 0.04, real_words[i+1]["end"])
-                    log.info(f"Loaded {len(real_words)} acoustic word timestamps from {cp.name}")
-                    break
-            except Exception as _e_load:
-                log.warn(f"Could not load words from {cp}: {_e_load}")
+        for cp in candidate_words_paths:
+            if cp.exists() and cp.is_file():
+                try:
+                    loaded = _json.loads(cp.read_text(encoding="utf-8"))
+                    real_words = _sanitize_words_list(loaded)
+                    if real_words:
+                        log.info(f"Loaded {len(real_words)} acoustic word timestamps from {cp.name}")
+                        break
+                except Exception as _e_load:
+                    log.warn(f"Could not load words from {cp}: {_e_load}")
 
     def _rgb_to_ass(hex_color: str, alpha: int = 0) -> str:
         """#RRGGBB → &HAABBGGRR. alpha: 0x00=opaque, 0xFF=transparent."""
@@ -4473,7 +4708,7 @@ def _burn_subtitles_pass(src: Path, srt_path: Path, st: dict,
     dim_clr = _rgb_to_ass(_dim_hex, alpha=0x00)
     hl_clr  = _rgb_to_ass(hl_color_hex)
 
-    # CapCut-style opaque background box (BorderStyle=4 in libass)
+    # CapCut-style opaque background box (BorderStyle=3 in libass)
     _sub_bg_box     = bool(st.get("sub_bg_box", False))
     _sub_bg_box_hex = st.get("sub_bg_box_color", "#000000")
     _sub_bg_opacity = max(0, min(100, int(st.get("sub_bg_box_opacity", 80))))
@@ -4483,7 +4718,8 @@ def _burn_subtitles_pass(src: Path, srt_path: Path, st: dict,
     _outline_val    = 0 if _sub_bg_box else 3
     _shadow_val     = 0 if _sub_bg_box else 1
 
-    dt_parts: list[str] = []
+    _safe_stem = re.sub(r"[^A-Za-z0-9._\-]", "_", stem_hint[:30])
+    _uid = uuid.uuid4().hex[:8]
 
     if sub_style in ("Word Pop", "Viral Bounce"):
         is_bounce = (sub_style == "Viral Bounce")
@@ -4500,8 +4736,8 @@ def _burn_subtitles_pass(src: Path, srt_path: Path, st: dict,
         ass_buf = [
             "[Script Info]",
             "ScriptType: v4.00+",
-            "PlayResX: 1080",
-            "PlayResY: 1920",
+            f"PlayResX: {_DW}",
+            f"PlayResY: {_DH}",
             "ScaledBorderAndShadow: yes",
             "",
             "[V4+ Styles]",
@@ -4521,16 +4757,13 @@ def _burn_subtitles_pass(src: Path, srt_path: Path, st: dict,
             wt = _esc_ass(w["word"].upper() if _sub_uppercase else w["word"])
             ws = max(0.0, w["start"] + _offset_s)
             we = max(ws + 0.05, w["end"] + _offset_s)
-            # Smooth transition between rapid consecutive words
             if idx_w < len(words) - 1:
                 next_ws = max(0.0, words[idx_w + 1]["start"] + _offset_s)
                 if next_ws > we and (next_ws - we) <= 0.25:
                     we = next_ws
-            # Viral Bounce: dynamic scale-up pop transform tag (118% -> 100%) for instant punchiness
             bounce_tag = r"{\t(0,70,\fscx118\fscy118)\t(70,140,\fscx100\fscy100)}" if is_bounce else ""
             raw_events.append({"start": ws, "end": we, "tag": bounce_tag, "text": wt})
 
-        # Strict De-overlap so consecutive word pop events never overlap on screen
         raw_events.sort(key=lambda ev: ev["start"])
         for i in range(len(raw_events) - 1):
             if raw_events[i]["end"] > raw_events[i + 1]["start"]:
@@ -4543,15 +4776,11 @@ def _burn_subtitles_pass(src: Path, srt_path: Path, st: dict,
                 )
 
         ass_content = _embed_font_in_ass("\n".join(ass_buf) + "\n", _sub_fn_key)
-        _safe_stem = re.sub(r"[^A-Za-z0-9._\-]", "_", src.stem[:30])
-        _uid = uuid.uuid4().hex[:8]
         ass_path = Path(_tmp.gettempdir()) / f"wordpop_{_uid}_{_safe_stem}.ass"
-        Path(ass_path).write_text(ass_content, encoding="utf-8-sig")
+        ass_path.write_text(ass_content, encoding="utf-8-sig")
+        return ass_path
 
-        ass_esc = str(ass_path).replace("\\", "/").replace(":", "\\:")
-        dt_parts.append(f"subtitles='{ass_esc}'")
-
-    elif sub_style == "Highlight Line":
+    if sub_style == "Highlight Line":
         if real_words:
             log.info(f"✨ Highlight Line mode (Acoustic ASS Karaoke with .words.json) — {len(real_words)} words")
         else:
@@ -4560,8 +4789,8 @@ def _burn_subtitles_pass(src: Path, srt_path: Path, st: dict,
         ass_buf = [
             "[Script Info]",
             "ScriptType: v4.00+",
-            "PlayResX: 1080",
-            "PlayResY: 1920",
+            f"PlayResX: {_DW}",
+            f"PlayResY: {_DH}",
             "WrapStyle: 1",
             "ScaledBorderAndShadow: yes",
             "",
@@ -4578,7 +4807,6 @@ def _burn_subtitles_pass(src: Path, srt_path: Path, st: dict,
             "Format: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text",
         ]
 
-        # Partition real_words into srt_cues strictly by midpoint boundaries between adjacent cues
         cue_word_map: list[list[dict]] = [[] for _ in srt_cues]
         if real_words:
             boundaries = [
@@ -4592,7 +4820,7 @@ def _burn_subtitles_pass(src: Path, srt_path: Path, st: dict,
                     idx += 1
                 cue_word_map[idx].append(w)
 
-        MAX_WORDS_PER_LINE = 5  # max words shown at once on screen
+        MAX_WORDS_PER_LINE = 5
         raw_karaoke_dialogues = []
 
         for ci, cue in enumerate(srt_cues):
@@ -4607,7 +4835,6 @@ def _burn_subtitles_pass(src: Path, srt_path: Path, st: dict,
             if not cue_words:
                 continue
 
-            # Split long cue into ≤5-word sub-groups
             sub_groups: list[list[dict]] = [
                 cue_words[i:i + MAX_WORDS_PER_LINE]
                 for i in range(0, len(cue_words), MAX_WORDS_PER_LINE)
@@ -4622,10 +4849,7 @@ def _burn_subtitles_pass(src: Path, srt_path: Path, st: dict,
                     w_first_s = max(0.0, grp[0]["start"] + _offset_s)
                     w_last_e  = max(w_first_s + 0.05, grp[-1]["end"] + _offset_s)
 
-                    if gi == 0:
-                        grp_start = min(w_first_s, c_start)
-                    else:
-                        grp_start = w_first_s
+                    grp_start = min(w_first_s, c_start) if gi == 0 else w_first_s
 
                     if gi < n_grps - 1:
                         next_first_s = max(0.0, sub_groups[gi + 1][0]["start"] + _offset_s)
@@ -4646,7 +4870,6 @@ def _burn_subtitles_pass(src: Path, srt_path: Path, st: dict,
                     "grp": grp,
                 })
 
-        # Strict De-overlap: clamp any overlapping dialogue end times to the next dialogue start
         raw_karaoke_dialogues.sort(key=lambda d: d["start"])
         for i in range(len(raw_karaoke_dialogues) - 1):
             if raw_karaoke_dialogues[i]["end"] > raw_karaoke_dialogues[i + 1]["start"]:
@@ -4669,7 +4892,7 @@ def _burn_subtitles_pass(src: Path, srt_path: Path, st: dict,
                 wt = _esc_ass(w["word"].upper() if _sub_uppercase else w["word"])
                 w_s = max(grp_start, min(w["start"] + _offset_s, grp_end))
                 if i < len(grp) - 1:
-                    w_next_s = max(w_s, min(grp[i+1]["start"] + _offset_s, grp_end))
+                    w_next_s = max(w_s, min(grp[i + 1]["start"] + _offset_s, grp_end))
                     dur_cs   = max(1, int(round((w_next_s - w_s) * 100)))
                     parts.append(f"{{\\k{dur_cs}}}{wt} ")
                 else:
@@ -4682,102 +4905,94 @@ def _burn_subtitles_pass(src: Path, srt_path: Path, st: dict,
             )
 
         ass_content = _embed_font_in_ass("\n".join(ass_buf) + "\n", _sub_fn_key)
-        _safe_stem = re.sub(r"[^A-Za-z0-9._\-]", "_", src.stem[:30])
-        _uid = uuid.uuid4().hex[:8]
         ass_path = Path(_tmp.gettempdir()) / f"karaoke_{_uid}_{_safe_stem}.ass"
-        Path(ass_path).write_text(ass_content, encoding="utf-8-sig")
+        ass_path.write_text(ass_content, encoding="utf-8-sig")
         log.info(f"📄  ASS Karaoke file: {ass_path}  ({len(ass_buf) - 13} dialogue lines)")
+        return ass_path
 
-        ass_esc = str(ass_path).replace("\\", "/").replace(":", "\\:")
-        dt_parts.append(f"subtitles='{ass_esc}'")
+    # Normal mode — phrase cues from SRT rendered via ASS/libass
+    log.info(f"🔤  Burning {len(srt_cues)} subtitle cues (Normal, ASS wrap)…")
+    _norm_clr = _rgb_to_ass(st.get("sub_dim_color", "#FFFFFF"), alpha=0x00)
+    _normal_ass: list[str] = [
+        "[Script Info]",
+        "ScriptType: v4.00+",
+        f"PlayResX: {_DW}",
+        f"PlayResY: {_DH}",
+        "WrapStyle: 1",
+        "ScaledBorderAndShadow: yes",
+        "",
+        "[V4+ Styles]",
+        "Format: Name,Fontname,Fontsize,PrimaryColour,SecondaryColour,"
+        "OutlineColour,BackColour,Bold,Italic,Underline,StrikeOut,"
+        "ScaleX,ScaleY,Spacing,Angle,BorderStyle,Outline,Shadow,"
+        "Alignment,MarginL,MarginR,MarginV,Encoding",
+        f"Style: Normal,{_sub_ass_fontname},{fontsize},{_norm_clr},{_norm_clr},"
+        f"&H00000000,{_sub_back_clr},{_sub_bold_val},{_sub_italic_val},0,0,100,100,0,0,{_border_style},{_outline_val},{_shadow_val},2,"
+        f"80,80,{_sub_margin_v},0",
+        "",
+        "[Events]",
+        "Format: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text",
+    ]
 
-    else:
-        # Normal mode — phrase cues from SRT → rendered via ASS/libass so that
-        # long lines wrap automatically (WrapStyle: 1 = smart end-of-line wrap).
-        # The old drawtext approach had no wrapping, causing text to overflow.
-        cues = _sanitize_cues(_parse_srt(srt_path))
-        if not cues:
-            log.warn("SRT has no cues — subtitle pass skipped.")
-            return src
-        log.info(f"🔤  Burning {len(cues)} subtitle cues (Normal, ASS wrap)…")
+    raw_normal_dialogues = []
+    for cue in srt_cues:
+        s = max(0.0, cue["start"] + _offset_s)
+        e = max(0.0, cue["end"]   + _offset_s)
+        if e <= s:
+            continue
+        txt_raw = cue["text"].upper() if _sub_uppercase else cue["text"]
+        raw_normal_dialogues.append({"start": s, "end": e, "text": _esc_ass(txt_raw)})
 
-        def _to_ass_ts_n(secs: float) -> str:
-            h_  = int(secs // 3600)
-            m_  = int((secs % 3600) // 60)
-            s_  = secs % 60
-            cs_ = int(round((s_ % 1) * 100))
-            return f"{h_}:{m_:02d}:{int(s_):02d}.{cs_:02d}"
+    raw_normal_dialogues.sort(key=lambda d: d["start"])
+    for i in range(len(raw_normal_dialogues) - 1):
+        if raw_normal_dialogues[i]["end"] > raw_normal_dialogues[i + 1]["start"]:
+            raw_normal_dialogues[i]["end"] = raw_normal_dialogues[i + 1]["start"]
 
-        def _esc_ass_n(t: str) -> str:
-            return t.replace("\\", "\\\\").replace("{", "\\{").replace("}", "\\}")
+    for d in raw_normal_dialogues:
+        if d["end"] > d["start"] + 0.04:
+            _normal_ass.append(
+                f"Dialogue: 0,{_to_ass_ts(d['start'])},{_to_ass_ts(d['end'])},"
+                f"Normal,,0,0,0,,{_sub_pos}{d['text']}"
+            )
 
-        # Normal text colour: use sub_dim_color if set, else default white
-        _ntxt_hex = st.get("sub_dim_color", "#FFFFFF").lstrip("#")
-        try:
-            _nr, _ng, _nb = int(_ntxt_hex[0:2], 16), int(_ntxt_hex[2:4], 16), int(_ntxt_hex[4:6], 16)
-            _norm_clr = f"&H00{_nb:02X}{_ng:02X}{_nr:02X}"
-        except Exception:
-            _norm_clr = "&H00FFFFFF"
-
-        _normal_ass: list[str] = [
-            "[Script Info]",
-            "ScriptType: v4.00+",
-            "PlayResX: 1080",
-            "PlayResY: 1920",
-            "WrapStyle: 1",           # ← smart word-wrap; prevents overflow
-            "ScaledBorderAndShadow: yes",
-            "",
-            "[V4+ Styles]",
-            "Format: Name,Fontname,Fontsize,PrimaryColour,SecondaryColour,"
-            "OutlineColour,BackColour,Bold,Italic,Underline,StrikeOut,"
-            "ScaleX,ScaleY,Spacing,Angle,BorderStyle,Outline,Shadow,"
-            "Alignment,MarginL,MarginR,MarginV,Encoding",
-            # Alignment=2 → bottom-centre; MarginL/R=80 gives 80px safe zone each side
-            f"Style: Normal,{_sub_ass_fontname},{fontsize},{_norm_clr},{_norm_clr},"
-            f"&H00000000,{_sub_back_clr},{_sub_bold_val},{_sub_italic_val},0,0,100,100,0,0,{_border_style},{_outline_val},{_shadow_val},2,"
-            f"80,80,{_sub_margin_v},0",
-            "",
-            "[Events]",
-            "Format: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text",
-        ]
-
-        raw_normal_dialogues = []
-        for cue in cues:
-            s   = max(0.0, cue["start"] + _offset_s)
-            e   = max(0.0, cue["end"]   + _offset_s)
-            if e <= s:
-                continue
-            txt_raw = cue["text"].upper() if _sub_uppercase else cue["text"]
-            txt = _esc_ass_n(txt_raw)
-            raw_normal_dialogues.append({"start": s, "end": e, "text": txt})
-
-        raw_normal_dialogues.sort(key=lambda d: d["start"])
-        for i in range(len(raw_normal_dialogues) - 1):
-            if raw_normal_dialogues[i]["end"] > raw_normal_dialogues[i + 1]["start"]:
-                raw_normal_dialogues[i]["end"] = raw_normal_dialogues[i + 1]["start"]
-
-        for d in raw_normal_dialogues:
-            if d["end"] > d["start"] + 0.04:
-                _normal_ass.append(
-                    f"Dialogue: 0,{_to_ass_ts_n(d['start'])},{_to_ass_ts_n(d['end'])},"
-                    f"Normal,,0,0,0,,{_sub_pos}{d['text']}"
-                )
-
-        ass_content_n = _embed_font_in_ass("\n".join(_normal_ass) + "\n", _sub_fn_key)
-        _safe_stem_n  = re.sub(r"[^A-Za-z0-9._\-]", "_", src.stem[:30])
-        _uid_n        = uuid.uuid4().hex[:8]
-        ass_path_n    = Path(_tmp.gettempdir()) / f"normal_sub_{_uid_n}_{_safe_stem_n}.ass"
-        ass_path_n.write_text(ass_content_n, encoding="utf-8-sig")
-
-        ass_esc_n = str(ass_path_n).replace("\\", "/").replace(":", "\\:")
-        dt_parts.append(f"subtitles='{ass_esc_n}'")
+    ass_content_n = _embed_font_in_ass("\n".join(_normal_ass) + "\n", _sub_fn_key)
+    ass_path_n = Path(_tmp.gettempdir()) / f"normal_sub_{_uid}_{_safe_stem}.ass"
+    ass_path_n.write_text(ass_content_n, encoding="utf-8-sig")
+    return ass_path_n
 
 
+def _burn_subtitles_pass(src: Path, srt_path: Path, st: dict,
+                         log: ToolLogger, progress_cb=None,
+                         render_cfg: Optional[dict] = None,
+                         words_json_path: Optional[Path] = None,
+                         orig_clip: Optional[Path] = None) -> Path:
+    """Second-pass subtitle burn-in — supports Normal, Word Pop, Viral Bounce, Highlight Line."""
+    import tempfile as _tmp
 
+    sub_style = st.get("sub_style", "Normal")
+    if not _ffmpeg_has_libass():
+        log.warn(
+            "⚠️  FFmpeg build does NOT support the 'subtitles' filter (libass missing). "
+            "Subtitle burn will be skipped. Re-install FFmpeg with libass support "
+            "or use the bundled build that ships with libass."
+        )
+        return src
 
-    if not dt_parts:
+    ass_path = _prepare_subtitle_ass(
+        srt_path=srt_path,
+        st=st,
+        log=log,
+        stem_hint=src.stem,
+        words_json_path=words_json_path,
+        orig_clip=orig_clip,
+        src=src,
+    )
+    if not ass_path or not ass_path.exists():
         log.warn("No subtitle cues generated — skipping burn.")
         return src
+
+    ass_esc = str(ass_path).replace("\\", "/").replace(":", "\\:")
+    dt_parts = [f"subtitles='{ass_esc}'"]
 
     # Use script file to avoid Windows command line character limits (8191 chars)
     _uid_flt  = uuid.uuid4().hex[:8]
@@ -4981,6 +5196,159 @@ def _run_ffmpeg_render(
 
 
 
+def _atomic_save_pil(im: "Image.Image", dst_path: Path, **save_kwargs) -> Optional[Path]:
+    """Save a PIL image atomically via a temp sibling so concurrent workers never read partial PNGs."""
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = dst_path.parent / f".{dst_path.stem}_{uuid.uuid4().hex[:8]}.tmp.png"
+    try:
+        im.save(str(tmp_path), format="PNG", **save_kwargs)
+        os.replace(str(tmp_path), str(dst_path))
+        return dst_path
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+        return None
+
+
+def _make_vignette_overlay_png(fg_w: int, fg_h: int, strength: int) -> Optional[Path]:
+    """Build or reuse a cached RGBA black-alpha PNG reproducing the Gaussian vignette mask."""
+    if not PIL_AVAILABLE or fg_w < 4 or fg_h < 4:
+        return None
+    _vs = max(5, min(100, int(strength)))
+    cache_dir = Path(tempfile.gettempdir()) / "opencut_vig_cache"
+    cache_path = cache_dir / f"vig_{fg_w}x{fg_h}_s{_vs}.png"
+    try:
+        if cache_path.exists() and cache_path.stat().st_size > 100:
+            return cache_path
+        import numpy as np
+
+        _sig = 0.80 - (_vs / 100.0) * 0.51
+        _amp = round(1.0 + (_vs / 100.0) * 0.5, 3)
+        _min_lum = round(max(0.0, 1.0 - (_vs / 100.0) * 0.75), 3)
+        sx = max(1e-3, fg_w * _sig / 2.0)
+        sy = max(1e-3, fg_h * _sig / 2.0)
+
+        xs = np.arange(fg_w, dtype=np.float32) - (fg_w / 2.0)
+        ys = np.arange(fg_h, dtype=np.float32) - (fg_h / 2.0)
+        gx = np.exp(-(xs * xs) / (2.0 * sx * sx))
+        gy = np.exp(-(ys * ys) / (2.0 * sy * sy))
+        gauss = np.outer(gy, gx)
+        factor = np.clip((gauss ** _amp) * _amp, _min_lum, 1.0)
+        alpha = np.clip(np.rint((1.0 - factor) * 255.0), 0, 255).astype(np.uint8)
+
+        rgba = np.zeros((fg_h, fg_w, 4), dtype=np.uint8)
+        rgba[:, :, 3] = alpha
+        im = Image.fromarray(rgba, mode="RGBA")
+        return _atomic_save_pil(im, cache_path, compress_level=1)
+    except Exception:
+        return None
+
+
+def _prepare_static_bg_image(img_path: Path, W: int, H: int) -> Optional[Path]:
+    """Pre-scale and center-crop a static background image once to (W, H) via PIL cache."""
+    if not PIL_AVAILABLE or not img_path.exists():
+        return None
+    try:
+        st_stat = img_path.stat()
+        key_raw = f"{img_path.resolve()}|{st_stat.st_mtime_ns}|{st_stat.st_size}|{W}x{H}"
+        key_hash = hashlib.sha1(key_raw.encode("utf-8", errors="replace")).hexdigest()[:16]
+        cache_dir = Path(tempfile.gettempdir()) / "opencut_bg_cache"
+        cache_path = cache_dir / f"bg_{key_hash}_{W}x{H}.png"
+        if cache_path.exists() and cache_path.stat().st_size > 100:
+            return cache_path
+
+        with Image.open(img_path) as raw_im:
+            im = ImageOps.exif_transpose(raw_im).convert("RGB")
+        iw, ih = im.size
+        if iw <= 0 or ih <= 0:
+            return None
+        scale = max(W / iw, H / ih)
+        nw = max(W, int(math.ceil(iw * scale)))
+        nh = max(H, int(math.ceil(ih * scale)))
+        if (nw, nh) != (iw, ih):
+            im = im.resize((nw, nh), Image.Resampling.LANCZOS)
+        left = max(0, (nw - W) // 2)
+        top = max(0, (nh - H) // 2)
+        im = im.crop((left, top, left + W, top + H))
+        return _atomic_save_pil(im, cache_path, compress_level=1)
+    except Exception:
+        return None
+
+
+def _prepare_static_overlay_image(
+    img_path: Path, ow: int, oh: int, opacity: float, rot: float
+) -> Optional["Image.Image"]:
+    """Pre-scale, tint opacity, and rotate a static image overlay in PIL matching FFmpeg geometry."""
+    if not PIL_AVAILABLE or not img_path.exists():
+        return None
+    try:
+        with Image.open(img_path) as raw_im:
+            im = ImageOps.exif_transpose(raw_im).convert("RGBA")
+        if im.size != (ow, oh):
+            im = im.resize((ow, oh), Image.Resampling.LANCZOS)
+        if abs(opacity - 1.0) > 0.01:
+            r, g, b, a = im.split()
+            a = a.point(lambda p: int(round(p * opacity)))
+            im = Image.merge("RGBA", (r, g, b, a))
+        if abs(rot) > 0.1:
+            diag = max(2, int(math.ceil(math.hypot(ow, oh))))
+            # FFmpeg rotate filter uses clockwise positive radians; PIL uses CCW degrees.
+            rotated = im.rotate(-rot, resample=Image.Resampling.BICUBIC, expand=True)
+            canvas = Image.new("RGBA", (diag, diag), (0, 0, 0, 0))
+            px = (diag - rotated.width) // 2
+            py = (diag - rotated.height) // 2
+            canvas.paste(rotated, (px, py), rotated)
+            im = canvas
+        return im
+    except Exception:
+        return None
+
+
+def _save_static_overlay_group(
+    entries: list[tuple[Any, int, int]],
+    W: int,
+    H: int,
+    out_dir: Path,
+    prefix: str,
+) -> Optional[tuple[Path, int, int]]:
+    """Save one static overlay or composite consecutive full-clip static overlays into one PNG."""
+    if not PIL_AVAILABLE or not entries:
+        return None
+    try:
+        if len(entries) == 1:
+            im, ox, oy = entries[0]
+            out_path = out_dir / f"{prefix}_{uuid.uuid4().hex[:10]}.png"
+            im.save(str(out_path), format="PNG", compress_level=1)
+            return out_path, ox, oy
+
+        x0 = max(0, min(ox for _, ox, _ in entries))
+        y0 = max(0, min(oy for _, _, oy in entries))
+        x1 = min(W, max(ox + im.width for im, ox, _ in entries))
+        y1 = min(H, max(oy + im.height for im, _, oy in entries))
+        if x1 <= x0 or y1 <= y0:
+            return None
+
+        canvas = Image.new("RGBA", (x1 - x0, y1 - y0), (0, 0, 0, 0))
+        cw, ch = canvas.size
+        for im, ox, oy in entries:
+            dx = ox - x0
+            dy = oy - y0
+            dst_x = max(0, dx)
+            dst_y = max(0, dy)
+            src_x = max(0, -dx)
+            src_y = max(0, -dy)
+            if src_x >= im.width or src_y >= im.height or dst_x >= cw or dst_y >= ch:
+                continue
+            canvas.alpha_composite(im, dest=(dst_x, dst_y), source=(src_x, src_y))
+        out_path = out_dir / f"{prefix}_{uuid.uuid4().hex[:10]}.png"
+        canvas.save(str(out_path), format="PNG", compress_level=1)
+        return out_path, x0, y0
+    except Exception:
+        return None
+
+
 def render_reup(clip: Path, dst: Path, title: str,
                 color_grade: bool, srt_path: Optional[Path],
                 log: ToolLogger,
@@ -5012,8 +5380,11 @@ def render_reup(clip: Path, dst: Path, title: str,
 
     # ── Encoding configuration (from Export Settings panel) ──────────────────
     rcfg   = render_cfg or {}
-    W      = int(rcfg.get("width",   REUP_W))
-    H      = int(rcfg.get("height",  REUP_H))
+    # Compose on the clip's design canvas so every edit coordinate lands where the preview shows it;
+    # the export resolution only sets a quality tier (its short side) applied by one final scale.
+    W, H   = frame_dims(st)
+    _q     = min(int(rcfg.get("width", REUP_W)), int(rcfg.get("height", REUP_H))) / 1080.0
+    OW, OH = int(round(W * _q / 2)) * 2, int(round(H * _q / 2)) * 2
     vcodec = rcfg.get("vcodec",  "libx264")
     acodec = rcfg.get("acodec",  "aac")
     crf    = int(rcfg.get("crf",    20))
@@ -5046,6 +5417,8 @@ def render_reup(clip: Path, dst: Path, title: str,
 
     log.info(f"📱 Rendering reup → {dst.name}")
     dst.parent.mkdir(parents=True, exist_ok=True)
+    _temp_render_files: list[Path] = []
+    _media_info = _probe_media_summary(clip)
 
     # ── Build filter_complex incrementally ───────────────────────────────────
 
@@ -5073,6 +5446,7 @@ def render_reup(clip: Path, dst: Path, title: str,
     # -shortest / -t ensures FFmpeg stops when the SHORTEST input ends (= main video)
     # without it, -loop 1 on an image or -stream_loop -1 on a video would run forever.
     use_shortest = False
+    _bg_loop_shortest = False
     _VID_EXTS = {".mp4", ".mov", ".webm", ".mkv", ".avi", ".ts", ".m4v", ".flv", ".wmv"}
     _IMG_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tiff"}
 
@@ -5092,30 +5466,49 @@ def render_reup(clip: Path, dst: Path, title: str,
         _effective_bg_path = bg_video_path
         _is_bg_video = Path(bg_video_path).suffix.lower() not in _IMG_EXTS
 
+    _src_fps_str = str(fps) if fps else _media_info["fps"]
+
     if _effective_bg_path:
         if _is_bg_video:
             inputs += ["-thread_queue_size", "512", "-stream_loop", "-1", "-i", str(_effective_bg_path)]
+            bg_filter = (
+                f"[{inp_idx}:v]scale={W}:{H}:force_original_aspect_ratio=increase,"
+                f"crop={W}:{H},setsar=1[bg]"
+            )
+            inp_idx += 1
+            use_shortest = True
         else:
-            inputs += ["-thread_queue_size", "512", "-loop", "1", "-i", str(_effective_bg_path)]
-        bg_filter = (
-            f"[{inp_idx}:v]scale={W}:{H}:force_original_aspect_ratio=increase,"
-            f"crop={W}:{H},setsar=1[bg]"
-        )
-        inp_idx += 1
-        use_shortest = True   # loop has infinite duration; need -shortest / -t
+            _pre_bg = _prepare_static_bg_image(Path(_effective_bg_path), W, H)
+            if _pre_bg and _pre_bg.exists():
+                # Decode single frame once, convert to yuv420p once, repeat frame in memory.
+                inputs += ["-thread_queue_size", "512", "-framerate", _src_fps_str, "-i", str(_pre_bg)]
+                bg_filter = f"[{inp_idx}:v]format=yuv420p,setsar=1,loop=loop=-1:size=1:start=0[bg]"
+                _bg_loop_shortest = True
+            else:
+                inputs += ["-thread_queue_size", "512", "-loop", "1", "-i", str(_effective_bg_path)]
+                bg_filter = (
+                    f"[{inp_idx}:v]scale={W}:{H}:force_original_aspect_ratio=increase,"
+                    f"crop={W}:{H},setsar=1[bg]"
+                )
+            inp_idx += 1
+            use_shortest = True
     else:
-        # Default: blurred source video as background
+        # Blurred source background computed at 1/4 resolution (~16x fewer pixels for boxblur).
+        _bg_sw = max(16, (W // 4) // 2 * 2)
+        _bg_sh = max(16, (H // 4) // 2 * 2)
+        _blur_chain = (
+            f"scale={_bg_sw}:{_bg_sh}:force_original_aspect_ratio=increase:flags=fast_bilinear,"
+            f"crop={_bg_sw}:{_bg_sh},"
+            f"boxblur=luma_radius=6:luma_power=2:chroma_radius=3:chroma_power=2,"
+            f"scale={W}:{H}:flags=bilinear,setsar=1"
+        )
         if cpt > 0 or cpb > 0 or cpl > 0 or cpr > 0:
             bg_filter = (
                 f"[0:v]crop=in_w*(1-{cpl:.4f}-{cpr:.4f}):in_h*(1-{cpt:.4f}-{cpb:.4f}):in_w*{cpl:.4f}:in_h*{cpt:.4f},"
-                f"scale={W}:{H}:force_original_aspect_ratio=increase,"
-                f"crop={W}:{H},boxblur=luma_radius=25:luma_power=5:chroma_radius=12:chroma_power=5[bg]"
+                f"{_blur_chain}[bg]"
             )
         else:
-            bg_filter = (
-                f"[0:v]scale={W}:{H}:force_original_aspect_ratio=increase,"
-                f"crop={W}:{H},boxblur=luma_radius=25:luma_power=5:chroma_radius=12:chroma_power=5[bg]"
-            )
+            bg_filter = f"[0:v]{_blur_chain}[bg]"
 
     # ── Copyright evasion transforms applied to fg ───────────────────────────
     # Flip (most effective evasion — changes video hash completely)
@@ -5142,53 +5535,77 @@ def render_reup(clip: Path, dst: Path, title: str,
     sat       = float(st.get("saturation", 1.0))
     if hue_shift != 0 or abs(sat - 1.0) > 0.01:
         fg_stages.append(f"hue=h={hue_shift}:s={sat:.3f}")
+
+    _vig_png: Optional[Path] = None
+    _vig_inp_idx = -1
     if st.get("vignette", False):
-        # Soft Gaussian vignette — mirrors the CV2 preview formula in server.py exactly.
-        # vignette_strength (5–100) controls σ: smaller → tighter bright center → darker corners.
-        _vs  = max(5, min(100, int(st.get("vignette_strength", 50))))
-        _sig = 0.80 - (_vs / 100.0) * 0.51  # maps 5→0.7745, 50→0.5450, 100→0.29
-        # geq mask = gaussian_2d^amp, clamped to [min_lum, 1.0].
-        # The pow exponent flattens the center so it stays bright.
-        _amp     = round(1.0 + (_vs / 100.0) * 0.5, 3)
-        _min_lum = round(max(0.0, 1.0 - (_vs / 100.0) * 0.75), 3)
-        # σ_x = W*_sig/2, σ_y = H*_sig/2 to match getGaussianKernel(cols, cols*_sig)
-        _sx = f"W*{_sig:.4f}/2"
-        _sy = f"H*{_sig:.4f}/2"
-        _gauss = (
-            f"exp(-((X-W/2)*(X-W/2))/(2*({_sx})*({_sx})))"
-            f"*exp(-((Y-H/2)*(Y-H/2))/(2*({_sy})*({_sy})))"
-        )
-        _vig = (
-            "geq="
-            f"lum='clip(lum(X\\,Y)*"
-            f"pow({_gauss},{_amp})"
-            f"*{1.0 + (_vs / 100.0) * 0.5:.3f}"  # amp factor matching _amp in CV2
-            f"/1.0"  # normalise: max of gaussian_2d at center = 1.0
-            f",{_min_lum}*lum(X\\,Y),255)':"
-            "cb='cb(X,Y)':"
-            "cr='cr(X,Y)'"
-        )
-        fg_stages.append(_vig)
+        _vs = max(5, min(100, int(st.get("vignette_strength", 50))))
+        _src_w = max(2, _media_info["width"])
+        _src_h = max(2, _media_info["height"])
+        if st.get("smart_zoom", False):
+            _src_w = max(2, int(_src_w * 0.98))
+            _src_h = max(2, int(_src_h * 0.98))
+        _fg_scaled_w = max(2, int(W * vw_scale / 2) * 2)
+        _fg_scaled_h = max(2, int(W * (_src_h / _src_w) * vh_scale / 2) * 2)
+        if cpt > 0 or cpb > 0 or cpl > 0 or cpr > 0:
+            _fg_vig_w = max(2, int(_fg_scaled_w * round(rem_w, 4)))
+            _fg_vig_h = max(2, int(_fg_scaled_h * round(rem_h, 4)))
+        else:
+            _fg_vig_w, _fg_vig_h = _fg_scaled_w, _fg_scaled_h
+        _vig_png = _make_vignette_overlay_png(_fg_vig_w, _fg_vig_h, _vs)
+        if _vig_png and _vig_png.exists():
+            inputs += ["-thread_queue_size", "512", "-i", str(_vig_png)]
+            _vig_inp_idx = inp_idx
+            inp_idx += 1
+        else:
+            # Fallback to CPU geq only if cached vignette PNG could not be created
+            _sig = 0.80 - (_vs / 100.0) * 0.51
+            _amp     = round(1.0 + (_vs / 100.0) * 0.5, 3)
+            _min_lum = round(max(0.0, 1.0 - (_vs / 100.0) * 0.75), 3)
+            _sx = f"W*{_sig:.4f}/2"
+            _sy = f"H*{_sig:.4f}/2"
+            _gauss = (
+                f"exp(-((X-W/2)*(X-W/2))/(2*({_sx})*({_sx})))"
+                f"*exp(-((Y-H/2)*(Y-H/2))/(2*({_sy})*({_sy})))"
+            )
+            _vig = (
+                "geq="
+                f"lum='clip(lum(X\\,Y)*"
+                f"pow({_gauss},{_amp})"
+                f"*{1.0 + (_vs / 100.0) * 0.5:.3f}"
+                f"/1.0"
+                f",{_min_lum}*lum(X\\,Y),255)':"
+                "cb='cb(X,Y)':"
+                "cr='cr(X,Y)'"
+            )
+            fg_stages.append(_vig)
 
-
-    if st.get("add_grain", False):
-        grain_s = max(1, min(10, int(st.get("grain_strength", 3))))
-        fg_stages.append(f"noise=alls={grain_s}:allf=t+u")
-
-    fg_filter = f"[0:v]{','.join(fg_stages)}[fg]"
+    fg_extra_parts: list[str] = []
+    if _vig_png and _vig_inp_idx >= 0:
+        _vig_out = "fg_vig" if st.get("add_grain", False) else "fg"
+        fg_extra_parts.append(f"[0:v]{','.join(fg_stages)}[fg_pre]")
+        fg_extra_parts.append(f"[fg_pre][{_vig_inp_idx}:v]overlay=0:0:format=auto:eof_action=repeat[{_vig_out}]")
+        if st.get("add_grain", False):
+            grain_s = max(1, min(10, int(st.get("grain_strength", 3))))
+            fg_extra_parts.append(f"[{_vig_out}]noise=alls={grain_s}:allf=t+u[fg]")
+    else:
+        if st.get("add_grain", False):
+            grain_s = max(1, min(10, int(st.get("grain_strength", 3))))
+            fg_stages.append(f"noise=alls={grain_s}:allf=t+u")
+        fg_extra_parts.append(f"[0:v]{','.join(fg_stages)}[fg]")
 
     vx_expr = f"+({video_x_offset})" if video_x_offset else ""
     vy_expr = f"+({video_y_offset})" if video_y_offset else ""
+    _comp_shortest = ":shortest=1" if _bg_loop_shortest else ""
     if cpt > 0 or cpb > 0 or cpl > 0 or cpr > 0:
         comp = (
             f"[bg][fg]overlay=((W-w/{rem_w:.4f})/2{vx_expr}+w*{cpl/rem_w:.4f}):"
-            f"((H-h/{rem_h:.4f})/2{vy_expr}+h*{cpt/rem_h:.4f})[comp0]"
+            f"((H-h/{rem_h:.4f})/2{vy_expr}+h*{cpt/rem_h:.4f}){_comp_shortest}[comp0]"
         )
     else:
-        comp = f"[bg][fg]overlay=((W-w)/2{vx_expr}):((H-h)/2{vy_expr})[comp0]"
+        comp = f"[bg][fg]overlay=((W-w)/2{vx_expr}):((H-h)/2{vy_expr}){_comp_shortest}[comp0]"
 
-
-    parts   = [bg_filter, fg_filter, comp]
+    parts   = [bg_filter, *fg_extra_parts, comp]
     current = "comp0"
 
     # ── 1. Blur / Delogo boxes (watermark / logo concealment on source video) ─
@@ -5280,13 +5697,36 @@ def render_reup(clip: Path, dst: Path, title: str,
 
     # ── 2. Multitrack Overlay Layers (Stickers / Cutouts / Images & Videos) ──
     # Rendered ON TOP of video + blur layer!
+    _pending_static_full: list[tuple[Any, int, int]] = []
+    _ovl_tmp_dir = Path(tempfile.gettempdir())
+    _ovl_out_idx = 0
+
+    def _flush_static_full():
+        nonlocal current, inp_idx, _ovl_out_idx
+        if not _pending_static_full:
+            return
+        saved = _save_static_overlay_group(
+            _pending_static_full, W, H, _ovl_tmp_dir, f"ovl_batch_{_ovl_out_idx}"
+        )
+        _pending_static_full.clear()
+        if not saved:
+            return
+        png_path, gx, gy = saved
+        _temp_render_files.append(png_path)
+        inputs.extend(["-thread_queue_size", "512", "-i", str(png_path)])
+        _comp_tag = f"comp_ovl_b{_ovl_out_idx}"
+        _ovl_out_idx += 1
+        parts.append(f"[{current}][{inp_idx}:v]overlay={gx}:{gy}:format=auto:eof_action=repeat[{_comp_tag}]")
+        current = _comp_tag
+        inp_idx += 1
+
     for _oi, _ovl in enumerate(st.get("overlays", [])):
         if not _ovl.get("enabled", True):
             continue
         _ovl_path_str = _ovl.get("remove_bg_path") if (_ovl.get("remove_bg") and _ovl.get("remove_bg_path")) else _ovl.get("path", "")
         if not _ovl_path_str or not Path(_ovl_path_str).exists():
             continue
-        
+
         _type    = _ovl.get("type", "image")
         _ox      = int(_ovl.get("x", 0))
         _oy      = int(_ovl.get("y", 0))
@@ -5297,9 +5737,45 @@ def render_reup(clip: Path, dst: Path, title: str,
         _st_t    = float(_ovl.get("start_time", 0.0) or 0.0)
         _end_t   = float(_ovl.get("end_time", 0.0) or 0.0)
 
-        # Input source
         _is_vid_ovl = (Path(_ovl_path_str).suffix.lower() in _VID_EXTS)
         _is_gif_ovl = (Path(_ovl_path_str).suffix.lower() == ".gif")
+        _is_static_img_ovl = (_type == "image" and not _is_vid_ovl and not _is_gif_ovl)
+        _is_timed_ovl = (_st_t > 0.01 or _end_t > 0.01)
+
+        if _is_static_img_ovl and not _is_timed_ovl:
+            _pil_ovl = _prepare_static_overlay_image(Path(_ovl_path_str), _ow, _oh, _opacity, _rot)
+            if _pil_ovl is not None:
+                _pending_static_full.append((_pil_ovl, _ox, _oy))
+                continue
+
+        _flush_static_full()
+
+        _enable_ovl = ""
+        if _is_timed_ovl:
+            if _end_t > _st_t + 0.01:
+                _enable_ovl = f":enable='between(t,{_st_t:.3f},{_end_t:.3f})'"
+            else:
+                _enable_ovl = f":enable='gte(t,{_st_t:.3f})'"
+
+        if _is_static_img_ovl:
+            _pil_ovl = _prepare_static_overlay_image(Path(_ovl_path_str), _ow, _oh, _opacity, _rot)
+            if _pil_ovl is not None:
+                _saved_one = _save_static_overlay_group(
+                    [(_pil_ovl, _ox, _oy)], W, H, _ovl_tmp_dir, f"ovl_one_{_oi}"
+                )
+                if _saved_one:
+                    _one_path, _gx, _gy = _saved_one
+                    _temp_render_files.append(_one_path)
+                    inputs += ["-thread_queue_size", "512", "-i", str(_one_path)]
+                    _comp_tag = f"comp_ovl_{_oi}"
+                    parts.append(
+                        f"[{current}][{inp_idx}:v]overlay={_gx}:{_gy}{_enable_ovl}:format=auto:eof_action=repeat[{_comp_tag}]"
+                    )
+                    current = _comp_tag
+                    inp_idx += 1
+                    continue
+
+        # Fallback / animated GIF / video overlay path
         if _is_gif_ovl:
             inputs += ["-thread_queue_size", "512", "-ignore_loop", "0", "-i", str(_ovl_path_str)]
             use_shortest = True
@@ -5312,7 +5788,6 @@ def render_reup(clip: Path, dst: Path, title: str,
         else:
             inputs += ["-thread_queue_size", "512", "-i", str(_ovl_path_str)]
 
-        # Scaling & Opacity & Rotation filter for overlay stream
         _ovl_stages = [f"scale={_ow}:{_oh}", "format=rgba"]
         if abs(_opacity - 1.0) > 0.01:
             _ovl_stages.append(f"colorchannelmixer=aa={_opacity:.3f}")
@@ -5322,18 +5797,12 @@ def render_reup(clip: Path, dst: Path, title: str,
         _ovl_tag = f"ovl_{_oi}"
         parts.append(f"[{inp_idx}:v]{','.join(_ovl_stages)}[{_ovl_tag}]")
 
-        # Enable expression for timeline bounds
-        _enable_ovl = ""
-        if _st_t > 0.01 or _end_t > 0.01:
-            if _end_t > _st_t + 0.01:
-                _enable_ovl = f":enable='between(t,{_st_t:.3f},{_end_t:.3f})'"
-            else:
-                _enable_ovl = f":enable='gte(t,{_st_t:.3f})'"
-
         _comp_tag = f"comp_ovl_{_oi}"
         parts.append(f"[{current}][{_ovl_tag}]overlay={_ox}:{_oy}{_enable_ovl}:format=auto:eof_action=repeat[{_comp_tag}]")
         current = _comp_tag
         inp_idx += 1
+
+    _flush_static_full()
 
     # ── 3. Title card overlay (Tiêu đề) ──────────────────────────────────────
     # Rendered ON TOP of video, blur, and stickers!
@@ -5350,6 +5819,8 @@ def render_reup(clip: Path, dst: Path, title: str,
         _render_title = effective_title.upper() if st.get("title_uppercase", False) else effective_title
         title_img = _make_title_image(
             _render_title,
+            width            = W,
+            height           = H,
             font_name        = st.get("font_name",         "impact"),
             font_size        = st.get("font_size",          52),
             text_color       = st.get("text_color",        "white"),
@@ -5418,6 +5889,8 @@ def render_reup(clip: Path, dst: Path, title: str,
             _ct_opacity = 0 if _ct_box_mode == "none" else int(_ct.get("box_opacity", 90))
             _ct_img = _make_title_image(
                 _ct_txt,
+                width            = W,
+                height           = H,
                 font_name        = _ct.get("font_name", "impact"),
                 font_size        = int(_ct.get("font_size", 40)),
                 text_color       = "custom",
@@ -5526,7 +5999,9 @@ def render_reup(clip: Path, dst: Path, title: str,
 
     # ── Custom Audio & Voiceover Swapping ─────────────────────────────────────
     # ── Video and Audio Trimming & Voiceover Swapping ─────────────────────────
-    vid_dur_secs = get_video_duration(clip) or 0.0
+    vid_dur_secs = _media_info["duration"] or get_video_duration(clip) or 0.0
+    clip_has_audio = bool(_media_info["has_audio"])
+    _clip_acodec = str(_media_info.get("audio_codec") or "").lower()
     video_trim_dur = float(st.get("video_trim_dur", 0.0))
     if 0.5 <= video_trim_dur < vid_dur_secs:
         effective_video_dur = video_trim_dur
@@ -5574,7 +6049,6 @@ def render_reup(clip: Path, dst: Path, title: str,
         parts.append(f"[{ca_inp_idx}:a]{','.join(ca_filter_stages)}[{ca_tag}]")
 
         # Mix with original video audio if orig_vol > 0.01
-        clip_has_audio = has_audio_stream(clip)
         if orig_vol > 0.01 and clip_has_audio:
             if effective_video_dur < vid_dur_secs:
                 parts.append(f"[0:a]atrim=duration={effective_video_dur:.3f},asetpts=PTS-STARTPTS,volume={orig_vol:.2f}[orig_a]")
@@ -5594,7 +6068,6 @@ def render_reup(clip: Path, dst: Path, title: str,
         else:
             use_shortest = True
     else:
-        clip_has_audio = has_audio_stream(clip)
         # No custom audio: if video was trimmed, trim original audio too
         if effective_video_dur < vid_dur_secs and clip_has_audio:
             parts.append(f"[0:a]atrim=duration={effective_video_dur:.3f},asetpts=PTS-STARTPTS[orig_a_trim]")
@@ -5613,26 +6086,60 @@ def render_reup(clip: Path, dst: Path, title: str,
             parts.append(f"[0:a]{','.join(af_parts)}[final_a_evaded]")
             custom_audio_map = "[final_a_evaded]"
 
-    # Audio mapping & options:
-    audio_mapping = []
+    # Audio mapping & options (stream-copy unaltered MP4-compatible audio to avoid AAC re-encode):
     if custom_audio_map:
         audio_mapping = ["-map", custom_audio_map, "-c:a", acodec, "-b:a", "192k"]
     elif clip_has_audio:
-        audio_mapping = ["-map", "0:a?", "-c:a", acodec, "-b:a", "192k"]
+        if _clip_acodec == acodec or (acodec == "aac" and _clip_acodec in {"aac", "mp3"}):
+            audio_mapping = ["-map", "0:a?", "-c:a", "copy"]
+        else:
+            audio_mapping = ["-map", "0:a?", "-c:a", acodec, "-b:a", "192k"]
     else:
         audio_mapping = ["-an"]
 
+    # ── Single-pass subtitle burn (when no OpenCV tracked blur pass needed) ───
+    tracked_boxes = [
+        b for b in st.get("blur_boxes", [])
+        if b.get("tracked") and Path(str(b.get("track_file", ""))).exists()
+    ]
+    _subtitles_burned_inline = False
+    if srt_path and srt_path.exists() and not tracked_boxes and _ffmpeg_has_libass():
+        _inline_ass = _prepare_subtitle_ass(
+            srt_path=srt_path,
+            st=st,
+            log=log,
+            stem_hint=dst.stem,
+            words_json_path=words_json_path,
+            orig_clip=clip,
+            src=dst,
+        )
+        if _inline_ass and _inline_ass.exists():
+            _temp_render_files.append(_inline_ass)
+            _ass_esc = str(_inline_ass).replace("\\", "/").replace(":", "\\:")
+            parts.append(f"[{current}]setpts=PTS-STARTPTS,subtitles='{_ass_esc}'[sub_done]")
+            current = "sub_done"
+            _subtitles_burned_inline = True
+            log.info(f"⚡ Single-pass subtitle burn enabled ({_inline_ass.name})")
+
+    if (OW, OH) != (W, H):
+        parts.append(f"[{current}]scale={OW}:{OH}:flags=lanczos[out_scaled]")
+        current = "out_scaled"
+
     # ── NVENC/QSV: force yuv420p AFTER all filter stages ──────────────────────
     # RGBA title PNG overlays output yuva420p which NVENC/QSV rejects.
-    # This must come AFTER blur boxes, watermark, and speed_tweak are built.
+    # This must come AFTER blur boxes, watermark, subtitles, and speed_tweak.
     if vcodec in {"h264_nvenc", "hevc_nvenc", "h264_qsv", "hevc_qsv"}:
         parts.append(f"[{current}]format=yuv420p[final_pix]")
         current = "final_pix"
 
-    # Write full filter_complex to a temp debug file for diagnosis
+    # Write full filter_complex to a script file (avoids Windows command-line escaping & length limits)
     _fc_str = ";".join(parts)
+    import tempfile as _tmpmod
+    _fc_safe = re.sub(r"[^A-Za-z0-9._\-]", "_", dst.stem[:30])
+    _fc_script = Path(_tmpmod.gettempdir()) / f"reup_fc_{uuid.uuid4().hex[:8]}_{_fc_safe}.txt"
+    _fc_script.write_text(_fc_str, encoding="utf-8")
+    _temp_render_files.append(_fc_script)
     try:
-        import tempfile as _tmpmod
         _dbg = Path(_tmpmod.gettempdir()) / f"reup_fc_{dst.stem[:40]}.txt"
         _dbg.write_text(_fc_str, encoding="utf-8")
         log.info(f"[DBG] FC ({len(parts)} parts, {len(_fc_str)} chars) → {_dbg}")
@@ -5652,7 +6159,7 @@ def render_reup(clip: Path, dst: Path, title: str,
     ]
 
     cmd = inputs + [
-        "-filter_complex", _fc_str,
+        "-filter_complex_script", str(_fc_script),
         "-map", f"[{current}]",
         "-c:v", vcodec, "-preset", preset, *_quality_flag,
         *(["-r", str(fps)] if fps else []),
@@ -5672,23 +6179,30 @@ def render_reup(clip: Path, dst: Path, title: str,
     effective_render_dur = target_render_dur or vid_dur_secs
 
     stderr_lines: list[str] = []
-    result_rc = _run_ffmpeg_render(
-        cmd          = cmd,
-        stop_event   = stop_event,
-        n_blur       = n_blur,
-        vid_dur_secs = effective_render_dur,
-        progress_cb  = progress_cb,
-        # Don't pass browser overlay to _run_ffmpeg_render — caller in server.py owns cleanup.
-        # Pass PIL-generated title_img only so the function can delete it after FFmpeg finishes.
-        title_img    = None if _browser_overlay else title_img,
-        log          = log,
-        stderr_out   = stderr_lines,
-    )
-    for _ptp in _pil_custom_txt_pngs:
-        try:
-            _ptp.unlink(missing_ok=True)
-        except Exception:
-            pass
+    try:
+        result_rc = _run_ffmpeg_render(
+            cmd          = cmd,
+            stop_event   = stop_event,
+            n_blur       = n_blur,
+            vid_dur_secs = effective_render_dur,
+            progress_cb  = progress_cb,
+            # Don't pass browser overlay to _run_ffmpeg_render — caller in server.py owns cleanup.
+            # Pass PIL-generated title_img only so the function can delete it after FFmpeg finishes.
+            title_img    = None if _browser_overlay else title_img,
+            log          = log,
+            stderr_out   = stderr_lines,
+        )
+    finally:
+        for _ptp in _pil_custom_txt_pngs:
+            try:
+                _ptp.unlink(missing_ok=True)
+            except Exception:
+                pass
+        for _tfp in _temp_render_files:
+            try:
+                _tfp.unlink(missing_ok=True)
+            except Exception:
+                pass
 
     if progress_cb:
         progress_cb(1.0)
@@ -5699,14 +6213,13 @@ def render_reup(clip: Path, dst: Path, title: str,
         raise RuntimeError("FFmpeg ran but reup output file is missing.")
 
     # ── Second pass: apply tracked blur (OpenCV per-frame) BEFORE burning subtitles ──
-    tracked_boxes = [b for b in st.get("blur_boxes", []) if b.get("tracked")]
     for tb in tracked_boxes:
         tf = Path(tb.get("track_file", ""))
         if tf.exists():
             dst = _apply_tracked_blur_pass(dst, tf, st, log)
 
-    # ── Third pass: burn subtitles via drawtext (on top of blur & video) ─────
-    if srt_path and srt_path.exists():
+    # ── Fallback subtitle pass (when tracked blur ran or inline libass unavailable) ──
+    if srt_path and srt_path.exists() and not _subtitles_burned_inline:
         dst = _burn_subtitles_pass(dst, srt_path, st, log, progress_cb,
                                    render_cfg=render_cfg,
                                    words_json_path=words_json_path,

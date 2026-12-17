@@ -11,6 +11,8 @@ requiring Python, Git, or any dependencies on the client machine.
 import os
 import sys
 import json
+import hmac
+import hashlib
 import time
 import shutil
 import zipfile
@@ -25,6 +27,28 @@ from tkinter import ttk, messagebox
 APP_NAME = "OpenCut Bodycam Studio"
 DEFAULT_GITHUB_REPO = "https://github.com/HungYeager/auto-highlight"
 TIMEOUT_CHECK = 10
+
+
+def compute_file_sha256(file_path: str) -> str:
+    """Compute lowercase hexadecimal SHA-256 digest for a local file."""
+    digest = hashlib.sha256()
+    with open(file_path, "rb") as f:
+        while True:
+            chunk = f.read(1024 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest().lower()
+
+
+def verify_file_sha256(file_path: str, expected_sha256: str) -> bool:
+    """Verify file SHA-256 when an expected checksum string is provided."""
+    cleaned = str(expected_sha256 or "").strip().lower()
+    if not cleaned:
+        return True
+    expected_hex = cleaned.split()[0]
+    actual_hex = compute_file_sha256(file_path)
+    return hmac.compare_digest(actual_hex, expected_hex)
 
 
 def get_install_dir() -> str:
@@ -338,11 +362,13 @@ class LauncherApp(tk.Tk):
                 vdata = json.loads(resp.read().decode("utf-8"))
                 ver = str(vdata.get("version", "")).strip().lstrip("vV")
                 dl_url = str(vdata.get("download_url", "")).strip()
+                raw_sha256 = str(vdata.get("sha256", "") or "").strip()
                 if ver and not dl_url:
                     dl_url = f"https://github.com/{repo_clean}/releases/download/v{ver}/OpenCutStudio_v{ver}.zip"
                 if ver and dl_url:
                     raw_release = {
                         "tag_name": f"v{ver}",
+                        "sha256": raw_sha256,
                         "assets": [{
                             "name": os.path.basename(dl_url) or f"OpenCutStudio_v{ver}.zip",
                             "browser_download_url": dl_url,
@@ -355,6 +381,8 @@ class LauncherApp(tk.Tk):
         if api_release and raw_release:
             api_ver = parse_semver(api_release.get("tag_name", ""))
             raw_ver = parse_semver(raw_release.get("tag_name", ""))
+            if raw_ver == api_ver and raw_release.get("sha256"):
+                api_release["sha256"] = raw_release["sha256"]
             if raw_ver > api_ver:
                 # Kiểm tra nhanh xem file zip trên Releases của raw_release đã tải lên xong chưa
                 try:
@@ -440,7 +468,12 @@ class LauncherApp(tk.Tk):
                 self.set_status(f"Đang chuẩn bị tải gói Studio v{remote_tag}...", 15)
                 self.after(0, lambda: self.footer_lbl.config(text=f"Cài đặt mới: v{remote_tag}"))
 
-            success = self.download_and_extract_engine(download_url, asset_size, remote_tag)
+            success = self.download_and_extract_engine(
+                download_url,
+                asset_size,
+                remote_tag,
+                expected_sha256=release_info.get("sha256", ""),
+            )
             log(f"download_and_extract_engine result: {success}")
             if not success:
                 self.set_status(f"Lỗi: Không thể hoàn tất cài đặt bản v{remote_tag}", 0)
@@ -463,7 +496,7 @@ class LauncherApp(tk.Tk):
         self.set_status("Đang khởi động OpenCut Studio Engine...", 95)
         self.launch_engine(engine_exe)
 
-    def download_and_extract_engine(self, url: str, total_bytes: int, tag_version: str) -> bool:
+    def download_and_extract_engine(self, url: str, total_bytes: int, tag_version: str, expected_sha256: str = "") -> bool:
         temp_dir = os.path.join(self.install_dir, "temp_downloads")
         os.makedirs(temp_dir, exist_ok=True)
         zip_path = os.path.join(temp_dir, "engine_download.zip")
@@ -521,6 +554,8 @@ class LauncherApp(tk.Tk):
                 if 0 < existing_bytes < total_bytes:
                     req_headers["Range"] = f"bytes={existing_bytes}-"
                     file_mode = "ab"
+                    downloaded = existing_bytes
+                elif total_bytes > 0 and existing_bytes >= total_bytes:
                     downloaded = existing_bytes
 
                 if downloaded < total_bytes or total_bytes == 0:
@@ -581,11 +616,44 @@ class LauncherApp(tk.Tk):
                 log(f"Download error: {e}")
                 return False
 
-        # 4. Đóng mọi tiến trình OpenCutStudio cũ đang chạy trong app_dir
+        # 4. Verify ZIP integrity & SHA-256 BEFORE killing running engine or deleting old app files
+        if not os.path.exists(target_zip_to_extract) or not zipfile.is_zipfile(target_zip_to_extract):
+            log(f"Invalid or missing ZIP archive: {target_zip_to_extract}")
+            if not local_zip and os.path.exists(zip_path):
+                try:
+                    os.remove(zip_path)
+                except OSError:
+                    pass
+            return False
+
+        try:
+            with zipfile.ZipFile(target_zip_to_extract, "r") as check_zf:
+                bad_entry = check_zf.testzip()
+                if bad_entry is not None:
+                    raise zipfile.BadZipFile(f"CRC failure at {bad_entry}")
+        except Exception as zerr:
+            log(f"ZIP integrity check failed: {zerr}")
+            if not local_zip and os.path.exists(zip_path):
+                try:
+                    os.remove(zip_path)
+                except OSError:
+                    pass
+            return False
+
+        if expected_sha256 and not verify_file_sha256(target_zip_to_extract, expected_sha256):
+            log("SHA-256 verification failed for Engine archive; aborting extraction.")
+            if not local_zip and os.path.exists(zip_path):
+                try:
+                    os.remove(zip_path)
+                except OSError:
+                    pass
+            return False
+
+        # 5. Đóng mọi tiến trình OpenCutStudio cũ đang chạy trong app_dir
         log("Calling kill_running_engine before extraction...")
         kill_running_engine(self.install_dir)
 
-        # 5. Xóa sạch bản cũ trong thư mục app (chỉ giữ lại dữ liệu cá nhân) trước khi giải nén Engine mới
+        # 6. Xóa sạch bản cũ trong thư mục app (chỉ giữ lại dữ liệu cá nhân) trước khi giải nén Engine mới
         self.set_status(f"Đang dọn dẹp bản cũ & giải nén Engine v{tag_version}...", 86)
         app_dir = os.path.join(self.install_dir, "app")
         os.makedirs(app_dir, exist_ok=True)
@@ -596,6 +664,7 @@ class LauncherApp(tk.Tk):
             "youtube_history.json",
             "danh_sach_youtube_goc.csv",
             "output_clips",
+            "overlay_assets",
             "raw_cuts",
         }
         try:
@@ -633,8 +702,8 @@ class LauncherApp(tk.Tk):
                     if not rel:
                         continue
 
-                    # Giữ nguyên cấu hình người dùng cũ
-                    if rel in ["config.json", "cookies.txt", "session_data.json"]:
+                    # Giữ nguyên cấu hình và lịch sử người dùng cũ
+                    if rel in ["config.json", "cookies.txt", "session_data.json", "youtube_history.json", "danh_sach_youtube_goc.csv"]:
                         user_cfg = os.path.join(app_dir, rel)
                         if os.path.exists(user_cfg):
                             continue

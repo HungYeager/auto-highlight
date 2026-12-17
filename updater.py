@@ -10,6 +10,8 @@ and updates the local installation while strictly preserving user data
 import os
 import sys
 import json
+import hmac
+import hashlib
 import shutil
 import zipfile
 import subprocess
@@ -27,9 +29,12 @@ PROTECTED_ITEMS = {
     "config.json",
     "cookies.txt",
     "session_data.json",
+    "youtube_history.json",
+    "danh_sach_youtube_goc.csv",
     ".venv",
     ".git",
     "output_clips",
+    "overlay_assets",
     "temp_uploads",
     "raw_cuts",
     "test_out",
@@ -41,6 +46,28 @@ PROTECTED_ITEMS = {
     "open-code-review",
     "scratch"
 }
+
+
+def compute_file_sha256(file_path: str) -> str:
+    """Compute lowercase hexadecimal SHA-256 digest for a local file."""
+    digest = hashlib.sha256()
+    with open(file_path, "rb") as f:
+        while True:
+            chunk = f.read(1024 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest().lower()
+
+
+def verify_file_sha256(file_path: str, expected_sha256: str) -> bool:
+    """Verify file SHA-256 when an expected checksum is supplied."""
+    cleaned = str(expected_sha256 or "").strip().lower()
+    if not cleaned:
+        return True
+    expected_hex = cleaned.split()[0]
+    actual_hex = compute_file_sha256(file_path)
+    return hmac.compare_digest(actual_hex, expected_hex)
 
 def parse_version(v_str: str):
     """Chuyển chuỗi version '2.9.1' thành tuple số (2, 9, 1) để so sánh."""
@@ -65,10 +92,10 @@ def get_local_version() -> str:
             try:
                 with open(v_file, "r", encoding="utf-8") as f:
                     data = json.load(f)
-                    return data.get("version", "2.13.1")
+                    return data.get("version", "2.14.0")
             except Exception:
                 pass
-    return "2.13.1"
+    return "2.14.0"
 
 def get_repo_urls():
     """Lấy link version.json và link tải zip từ updater_config.json hoặc UPDATE_SERVER_URL."""
@@ -164,6 +191,21 @@ def check_and_apply_update():
         if not zipfile.is_zipfile(temp_zip):
             print("[Update] File tai ve khong hop le. Bo qua.")
             return
+
+        expected_sha256 = str(remote_data.get("sha256", "") or "").strip()
+        if expected_sha256 and not verify_file_sha256(temp_zip, expected_sha256):
+            print("[Update] Loi bao mat: SHA-256 checksum khong khop! Bo qua cap nhat.")
+            try:
+                os.remove(temp_zip)
+            except OSError:
+                pass
+            return
+
+        with zipfile.ZipFile(temp_zip, "r") as check_zf:
+            bad_member = check_zf.testzip()
+            if bad_member is not None:
+                print(f"[Update] File ZIP bi hong tai '{bad_member}'. Bo qua cap nhat.")
+                return
 
         print("[Update] Dang giai nen va cap nhat file...")
         # Dọn sạch thư mục web/dist/assets cũ để tránh tồn đọng bundle JS/CSS của bản cũ

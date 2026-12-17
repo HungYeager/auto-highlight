@@ -4,6 +4,7 @@
  * Deterministic Word Wrapping (wrapTitleText), and Full-Resolution 1080x1920
  * Title Card + Freeform Custom Text PNG Overlay Generation.
  */
+import { frameDims } from './frame';
 import { API } from './api';
 
 export const DEF = {
@@ -336,7 +337,7 @@ const canvasToBase64Png = (cvs) =>
     }, 'image/png')
   );
 
-export const buildTitleOverlayBlob = async (clip, W = 1080, H = 1920) => {
+export const buildTitleOverlayBlob = async (clip, W = frameDims(clip?.state?.frame).CW, H = frameDims(clip?.state?.frame).CH) => {
   const st = { ...DEF, ...(clip.state || {}) };
   const rawTitle = clip.title || '';
   const hasTitle = Boolean(rawTitle.trim());
@@ -409,7 +410,7 @@ export const buildTitleOverlayBlob = async (clip, W = 1080, H = 1920) => {
  * Render timed custom text layers (those with start_time > 0 or end_time > 0)
  * into individual 1080x1920 PNG base64 strings so FFmpeg can apply :enable='between(t,s,e)'.
  */
-export const buildTimedCustomTextBlobs = async (clip, W = 1080, H = 1920) => {
+export const buildTimedCustomTextBlobs = async (clip, W = frameDims(clip?.state?.frame).CW, H = frameDims(clip?.state?.frame).CH) => {
   const st = { ...DEF, ...(clip.state || {}) };
   const allCustomTexts = Array.isArray(st.custom_texts) ? st.custom_texts : [];
   const timedLayers = allCustomTexts.filter(

@@ -5,7 +5,7 @@ export const API = (typeof window !== 'undefined' && window.location && window.l
   ? `${window.location.origin}/api`
   : '/api';
 
-export const post = (url, body) => {
+export const post = (url, body, options = {}) => {
   let serialized = '{}';
   try {
     // If body contains React synthetic events or circular references, sanitize
@@ -18,6 +18,7 @@ export const post = (url, body) => {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: serialized,
+    ...options,
   });
 };
 

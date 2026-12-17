@@ -235,9 +235,18 @@ hidden = [
     "numpy.random",
     "numpy.ma",
 
-    # ── Auto-Updater module ──────────────────────────────────
+    # ── Auto-Updater & Modular Core/Routers ─────────────────
     "updater",
     "youtube_manager", "native_dialogs", "birefnet_engine",
+    "core",
+    "core.analysis_prompts",
+    "routers",
+    "routers.presets",
+    "routers.batches",
+    "routers.overlays",
+    "routers.youtube",
+    "routers.updates",
+    "routers.export_routes",
 
     # ── Standard Library holes PyInstaller can miss ───────────
     "ctypes",

@@ -6,7 +6,8 @@ FastAPI Backend Engine for OpenCut-Style Web Studio
 
 import asyncio
 import base64
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait as _futures_wait
+import datetime
 import io
 import json
 import os
@@ -17,7 +18,12 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Dict, List, Optional, Any, Tuple, Union
+from typing import Callable, Dict, List, Optional, Any, Tuple, Union
+
+# Alias __main__ (when executed directly via `python server.py`) as "server"
+# so modular routers and helpers resolve the live module without KeyError or split-brain imports.
+if __name__ != "server" and __name__ in sys.modules:
+    sys.modules.setdefault("server", sys.modules[__name__])
 
 # In windowless GUI mode (PyInstaller console=False on packaged client machines),
 # sys.stdout and sys.stderr are None. We wrap them safely to prevent any print() or
@@ -82,9 +88,10 @@ from pydantic import BaseModel
 
 # Import all top-level processing functions from app.py (no Tkinter class dependency)
 from app import (
-    CONFIG_FILE, MODEL_NAME, CLIP_DURATION, MIN_STORY_DUR, MAX_STORY_DUR,
+    CONFIG_FILE, MODEL_NAME, CLIP_DURATION, MIN_STORY_DUR, MAX_STORY_DUR, STORY_RANGES, frame_dims,
     FFMPEG, FFPROBE,
     AVAILABLE_ENCODERS, BEST_ENCODER, KeyRotator, ToolLogger,
+    GeminiRetryTracker, classify_gemini_error, get_fallback_flash_lite_model,
     get_video_duration, get_video_width, get_video_height,
     upload_video, analyze_video, delete_remote,
     _make_title_image, render_reup, _downsample_for_upload,
@@ -104,27 +111,109 @@ try:
 except ImportError:
     _probe_hw_encoders = None
 
+_encoder_probe_lock = threading.Lock()
+_encoder_probe_started = False
+
+
+def _is_running_under_test_runner() -> bool:
+    """Return True only when launched by unittest/pytest runner, never on transitive `import unittest`."""
+    if getattr(sys, "frozen", False):
+        return False
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return True
+    argv0 = os.path.basename(sys.argv[0] if sys.argv else "").lower()
+    if "pytest" in argv0 or "unittest" in argv0:
+        return True
+    main_mod = sys.modules.get("__main__")
+    main_file = str(getattr(main_mod, "__file__", "") or "").lower()
+    if "unittest" in main_file or "pytest" in main_file:
+        return True
+    if (
+        main_file
+        and (os.path.sep + "tests" + os.path.sep) in main_file
+        and os.path.basename(main_file).startswith("test_")
+    ):
+        return True
+    return False
+
+
 def _run_encoder_probe_and_apply():
     """Run GPU encoder probe in background, then auto-apply best encoder to config."""
-    import app as _app
-    if _probe_hw_encoders:
-        _probe_hw_encoders()  # updates _app.AVAILABLE_ENCODERS + _app.BEST_ENCODER
-    best = _app.BEST_ENCODER
-    # Only upgrade — never downgrade a user's explicit choice
-    current = app_state.config.get("export_encoder", "libx264")
-    if current == "libx264" and best != "libx264":
-        app_state.config["export_encoder"] = best
-        app_state.save_config()
-        print(f"[INFO] GPU encoder auto-selected: {best}", flush=True)
+    try:
+        import app as _app
+        if _probe_hw_encoders:
+            _probe_hw_encoders()  # updates _app.AVAILABLE_ENCODERS + _app.BEST_ENCODER
+        best = _app.BEST_ENCODER
+        state = globals().get("app_state")
+        if state is not None:
+            with STATE_LOCK:
+                # Only upgrade — never downgrade a user's explicit choice
+                current = state.config.get("export_encoder", "libx264")
+                if current == "libx264" and best != "libx264":
+                    state.config["export_encoder"] = best
+                    state.save_config()
+                    print(f"[INFO] GPU encoder auto-selected: {best}", flush=True)
+        bus = globals().get("_sse_bus")
+        if bus is not None:
+            bus.push("encoders_ready", {
+                "encoders": sorted(list(_app.AVAILABLE_ENCODERS)),
+                "best": best,
+            })
+    except Exception as exc:
+        print(f"[WARN] GPU encoder probe failed: {exc}", flush=True)
 
-# Run probe once at startup in daemon thread — takes ~1-2s per HW encoder tested
-threading.Thread(target=_run_encoder_probe_and_apply, daemon=True).start()
+
+def _start_encoder_probe_once():
+    """Launch background encoder probe at most once per process after app_state exists."""
+    global _encoder_probe_started
+    allow_env = os.environ.get("OPENCUT_ALLOW_ENCODER_PROBE")
+    if allow_env == "0":
+        return False
+    if _is_running_under_test_runner() and not allow_env:
+        return False
+    with _encoder_probe_lock:
+        if _encoder_probe_started:
+            return False
+        _encoder_probe_started = True
+    threading.Thread(target=_run_encoder_probe_and_apply, daemon=True).start()
+    return True
 try:
     from app import WHISPER_AVAILABLE
 except ImportError:
     WHISPER_AVAILABLE = False
 import tempfile
 from PIL import Image, ImageFilter, ImageDraw, ImageFont, ImageEnhance
+
+def _sanitize_code_prefix(raw: Optional[str], default: str = "COP") -> str:
+    """Normalize asset/export code prefix preserving Unicode letters (e.g. 'Đ')
+    and stripping accidentally pasted date/code digit tails (e.g. H1411001 -> H).
+    """
+    import unicodedata
+    cleaned = unicodedata.normalize("NFC", str(raw or ""))
+    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f\s]+', "", cleaned).upper()[:12]
+    m_date_tail = re.match(r"^([^\W\d_]+)\d{4,}$", cleaned, flags=re.UNICODE)
+    if m_date_tail:
+        cleaned = m_date_tail.group(1)
+    return cleaned or default
+
+
+def _extract_clean_title_from_stem(clip_stem: str) -> str:
+    """Strip any prior asset/Đông code prefix or local clip suffix to avoid double-prefixing."""
+    clean_stem = (clip_stem or "").strip()
+    m_dong = re.match(r"^[^\W\d_]+\d{7,}_[^_]*_(.*)$", clean_stem)
+    if m_dong:
+        return (m_dong.group(1) or "").strip()
+    m_new = re.match(r"^[^\W\d_]+\d{8,}(?:_(.*))?$", clean_stem)
+    if m_new:
+        return (m_new.group(1) or "").strip()
+    m_old = re.match(
+        r"^[^\W\d_]+\d{4}_\d{2,3}(?:_(.*?))?(?:_clip\d+)?(?:_\d{2}-\d{2}-\d{2})?$",
+        clean_stem,
+    )
+    if m_old:
+        return (m_old.group(1) or "").strip()
+    return re.sub(r"_clip\d+(?:_\d{2}-\d{2}-\d{2})?$", "", clean_stem).strip()
+
 
 def format_clip_filename(base_code: str, clip_index: int, title: str, suffix: str = ".mp4") -> str:
     """Format clip filename as H08106001_Title.mp4 without middle underscore."""
@@ -140,12 +229,58 @@ def format_clip_filename(base_code: str, clip_index: int, title: str, suffix: st
         return f"{clean_title}_clip{clip_seq}{suffix}"
     return f"clip_{clip_seq}{suffix}"
 
-def format_export_filename(clip_stem: str, custom_title: str = "", suffix: str = ".mp4") -> str:
-    """Format exported reup filename preserving H08106001_Title.mp4 pattern."""
-    clean_stem = clip_stem.strip()
 
-    # 1. Match modern pattern: e.g. H08106001_Title or H08106001
-    m_new = re.match(r"^([A-Za-z]+[0-9]{8,10})(?:_(.*))?$", clean_stem)
+def format_export_filename(
+    clip_stem: str,
+    custom_title: str = "",
+    suffix: str = ".mp4",
+    *,
+    naming_cfg: Optional[dict] = None,
+    seq_index: Optional[int] = None,
+    now: Optional[datetime.datetime] = None,
+) -> str:
+    """Format exported reup filename for Default mode (legacy) or Đông mode."""
+    clean_stem = (clip_stem or "").strip()
+    cfg = naming_cfg or {}
+
+    if cfg.get("naming_mode") == "dong":
+        cur_dt = now or datetime.datetime.now()
+        raw_d = re.sub(r"\D", "", str(cfg.get("dong_day") or ""))
+        dd = f"{max(1, min(31, int(raw_d))):02d}" if raw_d else cur_dt.strftime("%d")
+        raw_m = re.sub(r"\D", "", str(cfg.get("dong_month") or ""))
+        mm = f"{max(1, min(12, int(raw_m))):02d}" if raw_m else cur_dt.strftime("%m")
+
+        raw_dong_pfx = cfg.get("dong_prefix")
+        if raw_dong_pfx is None or not str(raw_dong_pfx).strip():
+            raw_dong_pfx = cfg.get("youtube_code_prefix")
+        prefix = _sanitize_code_prefix(raw_dong_pfx, default="Đ")
+        if len(prefix) > 4 and prefix.endswith(f"{dd}{mm}"):
+            prefix = prefix[:-4]
+        else:
+            m_date_tail = re.match(r"^([^\W\d_]+)\d{4,}$", prefix)
+            if m_date_tail:
+                prefix = m_date_tail.group(1)
+        prefix = prefix or "Đ"
+
+        if seq_index is not None:
+            seq_val = max(1, int(seq_index))
+        else:
+            try:
+                seq_val = max(1, int(cfg.get("dong_start_index") or 1))
+            except (TypeError, ValueError):
+                seq_val = 1
+        seq_str = f"{seq_val:03d}"
+
+        sub_raw = str(cfg.get("dong_sub_code") if cfg.get("dong_sub_code") is not None else "01").strip()
+        sub_clean = sanitize(sub_raw).replace("_", "").strip() or "01"
+
+        title_src = custom_title.strip() if (custom_title and custom_title.strip()) else _extract_clean_title_from_stem(clean_stem)
+        final_title = sanitize(title_src)[:45].strip("_ ") if title_src else ""
+        return f"{prefix}{dd}{mm}{seq_str}_{sub_clean}_{final_title}{suffix}"
+
+    # Default mode — preserved identically
+    # 1. Match modern pattern: e.g. H08106001_Title or H08106001 or longer asset codes
+    m_new = re.match(r"^([^\W\d_]+[0-9]{8,})(?:_(.*))?$", clean_stem)
     if m_new:
         full_code = m_new.group(1)
         orig_title = m_new.group(2) or ""
@@ -153,7 +288,7 @@ def format_export_filename(clip_stem: str, custom_title: str = "", suffix: str =
         return f"{full_code}_{final_title}{suffix}" if final_title else f"{full_code}{suffix}"
 
     # 2. Match legacy pattern: e.g. H0810_60_Title_clip1_00-00-00
-    m_old = re.match(r"^([A-Za-z]+[0-9]{4})_([0-9]{2,3})(?:_(.*?))?(?:_clip([0-9]+))?(?:_[0-9]{2}-[0-9]{2}-[0-9]{2})?$", clean_stem)
+    m_old = re.match(r"^([^\W\d_]+[0-9]{4})_([0-9]{2,3})(?:_(.*?))?(?:_clip([0-9]+))?(?:_[0-9]{2}-[0-9]{2}-[0-9]{2})?$", clean_stem)
     if m_old:
         date_part = m_old.group(1)
         vid_num = int(m_old.group(2))
@@ -183,15 +318,22 @@ async def lifespan(app: FastAPI):
                 return
             _original(context)
         loop.set_exception_handler(_handler)
+    _start_encoder_probe_once()
     yield
 
-app = FastAPI(title="Viral Bodycam Clipper Engine", version="2.13.1", lifespan=lifespan)
+app = FastAPI(title="Viral Bodycam Clipper Engine", version="2.14.0", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=[
+        "http://localhost:8000",
+        "http://127.0.0.1:8000",
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+    ],
+    allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$",
     allow_credentials=False,
-    allow_methods=["*"],
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
     allow_headers=["*"],
 )
 
@@ -291,6 +433,18 @@ class AppState:
         # Separate event so stopping export never interferes with analysis
         self.export_cancel_event: threading.Event = threading.Event()
         self.export_progress: Dict[str, Any] = {"status": "idle", "completed": 0, "total": 0, "current": ""}
+        # Separate state & lock for bulk scene cutting/downloading so it never interferes with analysis or export
+        self.bulk_cut_cancel_event: threading.Event = threading.Event()
+        self.bulk_cut_lock: threading.Lock = threading.Lock()
+        self.bulk_cut_progress: Dict[str, Any] = {
+            "status": "idle",
+            "completed": 0,
+            "added": 0,
+            "failed": 0,
+            "total": 0,
+            "current": "",
+            "scope": "",
+        }
         # Persistent KeyRotator shared across all Gemini calls (title regen, transcription, etc.)
         self._key_rotator: Optional[Any] = None
         self._rotator_keys: List[str] = []
@@ -424,7 +578,7 @@ class AppState:
 
     def save_session(self):
         # Prevent unit tests from polluting production session_data.json
-        if ("unittest" in sys.modules or "pytest" in sys.modules) and not os.environ.get("OPENCUT_ALLOW_TEST_SESSION_SAVE"):
+        if _is_running_under_test_runner() and not os.environ.get("OPENCUT_ALLOW_TEST_SESSION_SAVE"):
             return
         try:
             with STATE_LOCK:
@@ -535,6 +689,7 @@ class AppState:
             "source_mask_bottom": 0.0,
             "source_mask_mode": "top",
             "direct_import_gen_title": True,
+            "send_title_to_edit": True,
             "auto_clean_temp": True,
             "min_viral_score": 6.0,
         }
@@ -665,9 +820,16 @@ class ConfigModel(BaseModel):
     source_mask_bottom: Optional[float] = 0.0
     source_mask_mode: Optional[str] = "top"
     direct_import_gen_title: Optional[bool] = True
+    send_title_to_edit: Optional[bool] = True
     auto_clean_temp: Optional[bool] = True
     analysis_parallel: Optional[int] = None   # concurrent analysis streams (1-10)
     youtube_code_prefix: Optional[str] = "COP"
+    naming_mode: Optional[str] = None
+    dong_prefix: Optional[str] = None
+    dong_day: Optional[str] = None
+    dong_month: Optional[str] = None
+    dong_start_index: Optional[int] = None
+    dong_sub_code: Optional[str] = None
     min_viral_score: Optional[float] = 6.0
     video_files: Optional[List[str]] = None
 
@@ -705,7 +867,21 @@ def update_config(cfg: ConfigModel):
     with STATE_LOCK:
         data = cfg.model_dump(exclude_unset=True) if hasattr(cfg, "model_dump") else cfg.dict(exclude_unset=True)
         for k, v in data.items():
-            if v is not None:
+            if v is None:
+                continue
+            if k == "youtube_code_prefix":
+                default_pfx = "Đ" if data.get("naming_mode", app_state.config.get("naming_mode")) == "dong" else "COP"
+                app_state.config[k] = _sanitize_code_prefix(v, default=default_pfx)
+            elif k == "dong_prefix":
+                app_state.config[k] = _sanitize_code_prefix(v, default="Đ")
+            elif k == "naming_mode":
+                app_state.config[k] = "dong" if str(v).strip() == "dong" else "default"
+            elif k == "dong_start_index":
+                try:
+                    app_state.config[k] = max(1, int(v))
+                except (TypeError, ValueError):
+                    app_state.config[k] = 1
+            else:
                 app_state.config[k] = v
         # Only overwrite video list when explicitly provided AND non-empty.
         # Prevents accidental reset when frontend config sync omits the field.
@@ -1032,6 +1208,7 @@ def list_encoders():
     return {
         "encoders": sorted(list(_app.AVAILABLE_ENCODERS)),
         "best": _app.BEST_ENCODER,
+        "probing": not bool(getattr(_app, "ENCODER_PROBE_DONE", True)),
     }
 
 
@@ -1044,263 +1221,7 @@ def get_ocr_status():
         "is_gpu": "GPU" in str(device),
     }
 
-# ── Multitrack Overlay & BiRefNet Endpoints ─────────────────────────────────
-
-class RemoveBgRequest(BaseModel):
-    path: str
-    type: Optional[str] = "image"  # "image" | "video"
-
-@app.post("/api/overlay/upload")
-async def upload_overlay(file: UploadFile = File(...)):
-    import uuid
-    import urllib.parse
-    ovl_dir = Path("overlay_assets")
-    ovl_dir.mkdir(exist_ok=True)
-    
-    ext = Path(file.filename).suffix.lower()
-    is_video = ext in {".mp4", ".mov", ".webm", ".mkv"}
-    ovl_type = "video" if is_video else "image"
-    
-    uid = uuid.uuid4().hex[:8]
-    safe_name = f"{uid}_{file.filename}"
-    dst = ovl_dir / safe_name
-    
-    content = await file.read()
-    with open(dst, "wb") as f:
-        f.write(content)
-        
-    w, h = 400, 400
-    if not is_video:
-        try:
-            with Image.open(dst) as im:
-                w, h = im.size
-        except Exception:
-            pass
-    else:
-        try:
-            cap = cv2.VideoCapture(str(dst))
-            if cap.isOpened():
-                w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-                h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-                cap.release()
-        except Exception:
-            pass
-
-    resolved_path = str(dst.resolve())
-    return {
-        "id": uid,
-        "name": file.filename,
-        "path": resolved_path,
-        "url": f"/overlay/file?path={urllib.parse.quote(resolved_path)}",
-        "type": ovl_type,
-        "w": w,
-        "h": h,
-    }
-
-
-class OverlayUrlRequest(BaseModel):
-    url: str
-
-@app.post("/api/overlay/upload_url")
-async def upload_overlay_from_url(req: OverlayUrlRequest):
-    """Fetch an image/video from a remote URL and save it as an overlay asset.
-
-    Solves CORS: the browser can't fetch arbitrary external images,
-    but the Python backend can. Frontend drags an image URL here.
-    Returns same shape as /api/overlay/upload.
-    """
-    import uuid, urllib.request, urllib.parse
-    import mimetypes
-
-    url = req.url.strip()
-    if not url.startswith("http"):
-        raise HTTPException(status_code=400, detail="Only http/https URLs supported")
-
-    ovl_dir = Path("overlay_assets")
-    ovl_dir.mkdir(exist_ok=True)
-
-    uid = uuid.uuid4().hex[:8]
-
-    try:
-        # urllib with a browser-like User-Agent to avoid 403 on image hosts
-        req_obj = urllib.request.Request(url, headers={
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-            "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
-        })
-        with urllib.request.urlopen(req_obj, timeout=15) as resp:
-            content_type = resp.headers.get("Content-Type", "image/jpeg").split(";")[0].strip()
-            data = resp.read()
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Could not fetch URL: {e}")
-
-    # Determine extension from content-type or URL path
-    ext = mimetypes.guess_extension(content_type) or Path(urllib.parse.urlparse(url).path).suffix
-    if ext in (".jpe", ""):
-        ext = ".jpg"
-    if ext not in {".jpg", ".jpeg", ".png", ".webp", ".gif", ".mp4", ".webm", ".mov"}:
-        ext = ".jpg"
-
-    is_video = ext in {".mp4", ".webm", ".mov"}
-    ovl_type = "video" if is_video else "image"
-
-    # Derive a readable filename from the URL
-    url_name = Path(urllib.parse.urlparse(url).path).name or "image"
-    if not Path(url_name).suffix:
-        url_name = url_name + ext
-    safe_name = f"{uid}_{url_name}"
-    dst = ovl_dir / safe_name
-
-    with open(dst, "wb") as f:
-        f.write(data)
-
-    w, h = 400, 400
-    if not is_video:
-        try:
-            with Image.open(dst) as im:
-                w, h = im.size
-        except Exception:
-            pass
-
-    resolved_path = str(dst.resolve())
-    return {
-        "id": uid,
-        "name": url_name,
-        "path": resolved_path,
-        "url": f"/overlay/file?path={urllib.parse.quote(resolved_path)}",
-        "type": ovl_type,
-        "w": w,
-        "h": h,
-    }
-
-
-@app.get("/api/overlay/file")
-@app.get("/overlay/file")
-def get_overlay_file(path: str):
-    p = Path(path)
-    if not p.exists():
-        raise HTTPException(status_code=404, detail="Overlay file not found")
-    ext = p.suffix.lower()
-    media_type = "application/octet-stream"
-    if ext in {".png", ".webp"}:
-        media_type = "image/png" if ext == ".png" else "image/webp"
-    elif ext == ".gif":
-        media_type = "image/gif"
-    elif ext in {".jpg", ".jpeg"}:
-        media_type = "image/jpeg"
-    elif ext in {".mp4", ".m4v"}:
-        media_type = "video/mp4"
-    elif ext in {".webm"}:
-        media_type = "video/webm"
-    elif ext in {".mov"}:
-        media_type = "video/quicktime"
-    return FileResponse(p, media_type=media_type)
-
-
-# ── Custom Audio & Voiceover Endpoints ─────────────────────────────────────────
-
-@app.post("/api/audio/upload")
-async def upload_custom_audio(file: UploadFile = File(...)):
-    import uuid
-    import urllib.parse
-    audio_dir = Path("audio_assets")
-    audio_dir.mkdir(exist_ok=True)
-    
-    uid = uuid.uuid4().hex[:8]
-    ext = Path(file.filename).suffix.lower()
-    raw_dst = audio_dir / f"{uid}_raw{ext}"
-    
-    content = await file.read()
-    with open(raw_dst, "wb") as f:
-        f.write(content)
-        
-    is_video = ext in {".mp4", ".mov", ".webm", ".mkv", ".avi", ".ts", ".flv"}
-    final_dst = raw_dst
-    if is_video or ext not in {".mp3", ".m4a", ".wav", ".aac"}:
-        out_m4a = audio_dir / f"{uid}.m4a"
-        cmd = [FFMPEG, "-y", "-i", str(raw_dst), "-vn", "-c:a", "aac", "-b:a", "192k", str(out_m4a)]
-        res = subprocess.run(cmd, capture_output=True, timeout=60, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        if res.returncode == 0 and out_m4a.exists():
-            final_dst = out_m4a
-            try:
-                raw_dst.unlink(missing_ok=True)
-            except Exception:
-                pass
-    
-    dur = get_video_duration(final_dst) or 0.0
-    resolved_path = str(final_dst.resolve())
-    return {
-        "id": uid,
-        "name": file.filename,
-        "path": resolved_path,
-        "url": f"/audio/file?path={urllib.parse.quote(resolved_path)}",
-        "duration": round(dur, 2),
-    }
-
-
-@app.get("/api/audio/file")
-@app.get("/audio/file")
-def get_audio_file(path: str):
-    p = Path(path)
-    if not p.exists():
-        raise HTTPException(status_code=404, detail="Audio file not found")
-    ext = p.suffix.lower()
-    media_type = "audio/mpeg" if ext == ".mp3" else "audio/mp4" if ext in {".m4a", ".aac"} else "audio/wav" if ext == ".wav" else "application/octet-stream"
-    return FileResponse(p, media_type=media_type)
-
-
-@app.post("/api/overlay/remove_bg")
-async def overlay_remove_bg(req: RemoveBgRequest):
-    import urllib.parse
-    src_p = Path(req.path)
-    if not src_p.exists():
-        raise HTTPException(status_code=404, detail=f"Source file not found: {req.path}")
-    
-    app_state.log(f"✂️ BiRefNet: Tách nền cho {src_p.name}...", "info")
-    try:
-        import birefnet_engine
-        out_dir = Path("overlay_assets/cutouts")
-        out_dir.mkdir(parents=True, exist_ok=True)
-        
-        is_gif = src_p.suffix.lower() == ".gif"
-        is_video = req.type == "video" or src_p.suffix.lower() in {".mp4", ".mov", ".webm", ".mkv"}
-        is_animated_img = is_gif
-        if not is_animated_img and not is_video and src_p.suffix.lower() in {".webp", ".png", ".apng"}:
-            try:
-                from PIL import Image as _PILImg
-                with _PILImg.open(str(src_p)) as _timg:
-                    if getattr(_timg, "is_animated", False) and getattr(_timg, "n_frames", 1) > 1:
-                        is_animated_img = True
-            except Exception:
-                pass
-
-        if is_animated_img:
-            dst_p = out_dir / f"{src_p.stem}_nobg.gif"
-            birefnet_engine.remove_gif_background(
-                src_p, dst_p,
-                progress_cb=lambda pct, msg: app_state.log(f"[BiRefNet GIF] {msg}", "info"),
-                ffmpeg_bin=FFMPEG
-            )
-        elif is_video:
-            dst_p = out_dir / f"{src_p.stem}_nobg.webm"
-            birefnet_engine.remove_video_background(
-                src_p, dst_p,
-                progress_cb=lambda pct, msg: app_state.log(f"[BiRefNet Video] {msg}", "info"),
-                ffmpeg_bin=FFMPEG
-            )
-        else:
-            dst_p = out_dir / f"{src_p.stem}_nobg.png"
-            birefnet_engine.remove_image_background(src_p, dst_p)
-            
-        resolved_dst = str(dst_p.resolve())
-        app_state.log(f"✅ BiRefNet: Tách nền thành công -> {dst_p.name}", "ok")
-        return {
-            "status": "ok",
-            "remove_bg_path": resolved_dst,
-            "remove_bg_url": f"/overlay/file?path={urllib.parse.quote(resolved_dst)}",
-        }
-    except Exception as e:
-        app_state.log(f"❌ BiRefNet error: {e}", "error")
-        raise HTTPException(status_code=500, detail=str(e))
+# Multitrack overlay, custom audio, and BiRefNet routes moved to routers/overlays.py
 
 # ── Native Windows Dialogs & System Endpoints ─────────────────────────────────
 
@@ -1412,62 +1333,86 @@ def _gemini_generate_video_title(
         )
 
     n_keys = max(1, len(rotator))
+    tracker = GeminiRetryTracker(model_name, n_keys)
     last_exc = None
+    attempt = 0
 
-    for attempt in range(n_keys):
+    while attempt < tracker.max_attempts:
         if stop_event.is_set():
             return None, "Stopped by user"
 
         key = rotator.acquire()
+        used_model = tracker.active_model
         remote = None
         client = None
         sdk = None
 
         try:
             client, sdk = build_client(key)
-            log_fn("info", f"[{video_path.name}] Uploading to Gemini (attempt {attempt+1}/{n_keys})...")
+            log_fn("info", f"[{video_path.name}] Uploading to Gemini (attempt {attempt+1}/{tracker.max_attempts})...")
             remote = upload_video(client, sdk, video_path, _make_logger(log_fn), stop_event)
             if not remote:
                 raise RuntimeError("Gemini video upload returned no remote file.")
 
-            log_fn("info", f"[{video_path.name}] Generating title with AI (attempt {attempt+1}/{n_keys})...")
-            if sdk == "new":
-                from google.genai import types as _gt
-                _safety = [
-                    _gt.SafetySetting(category=_gt.HarmCategory.HARM_CATEGORY_HATE_SPEECH,       threshold=_gt.HarmBlockThreshold.BLOCK_NONE),
-                    _gt.SafetySetting(category=_gt.HarmCategory.HARM_CATEGORY_HARASSMENT,        threshold=_gt.HarmBlockThreshold.BLOCK_NONE),
-                    _gt.SafetySetting(category=_gt.HarmCategory.HARM_CATEGORY_SEXUALLY_EXPLICIT, threshold=_gt.HarmBlockThreshold.BLOCK_NONE),
-                    _gt.SafetySetting(category=_gt.HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT, threshold=_gt.HarmBlockThreshold.BLOCK_NONE),
-                ]
-                _resp = client.models.generate_content(
-                    model=model_name,
-                    contents=[_gt.Content(role="user", parts=[
-                        _gt.Part.from_uri(file_uri=remote.uri, mime_type=remote.mime_type or "video/mp4"),
-                        _gt.Part.from_text(text=_gen_prompt),
-                    ])],
-                    config=_gt.GenerateContentConfig(
-                        temperature=0.7,
-                        max_output_tokens=200,
-                        safety_settings=_safety,
-                    ),
-                )
-            else:
-                _safe_p = _gen_prompt.encode("ascii", errors="replace").decode("ascii")
-                _m = client.GenerativeModel(model_name)
-                _resp = _m.generate_content(
-                    [remote, _safe_p],
-                    generation_config={
-                        "temperature": 0.7,
-                        "max_output_tokens": 200,
-                    },
-                    safety_settings=[
-                        {"category": "HARM_CATEGORY_HATE_SPEECH",       "threshold": "BLOCK_NONE"},
-                        {"category": "HARM_CATEGORY_HARASSMENT",         "threshold": "BLOCK_NONE"},
-                        {"category": "HARM_CATEGORY_SEXUALLY_EXPLICIT",  "threshold": "BLOCK_NONE"},
-                        {"category": "HARM_CATEGORY_DANGEROUS_CONTENT",  "threshold": "BLOCK_NONE"},
-                    ],
-                )
-            _raw = (_resp.text or "").strip()
+            def _invoke_title_gen(target_model: str) -> str:
+                if sdk == "new":
+                    from google.genai import types as _gt
+                    _safety = [
+                        _gt.SafetySetting(category=_gt.HarmCategory.HARM_CATEGORY_HATE_SPEECH,       threshold=_gt.HarmBlockThreshold.BLOCK_NONE),
+                        _gt.SafetySetting(category=_gt.HarmCategory.HARM_CATEGORY_HARASSMENT,        threshold=_gt.HarmBlockThreshold.BLOCK_NONE),
+                        _gt.SafetySetting(category=_gt.HarmCategory.HARM_CATEGORY_SEXUALLY_EXPLICIT, threshold=_gt.HarmBlockThreshold.BLOCK_NONE),
+                        _gt.SafetySetting(category=_gt.HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT, threshold=_gt.HarmBlockThreshold.BLOCK_NONE),
+                    ]
+                    _resp = client.models.generate_content(
+                        model=target_model,
+                        contents=[_gt.Content(role="user", parts=[
+                            _gt.Part.from_uri(file_uri=remote.uri, mime_type=remote.mime_type or "video/mp4"),
+                            _gt.Part.from_text(text=_gen_prompt),
+                        ])],
+                        config=_gt.GenerateContentConfig(
+                            temperature=0.7,
+                            max_output_tokens=200,
+                            safety_settings=_safety,
+                        ),
+                    )
+                else:
+                    _safe_p = _gen_prompt.encode("ascii", errors="replace").decode("ascii")
+                    _m = client.GenerativeModel(target_model)
+                    _resp = _m.generate_content(
+                        [remote, _safe_p],
+                        generation_config={
+                            "temperature": 0.7,
+                            "max_output_tokens": 200,
+                        },
+                        safety_settings=[
+                            {"category": "HARM_CATEGORY_HATE_SPEECH",       "threshold": "BLOCK_NONE"},
+                            {"category": "HARM_CATEGORY_HARASSMENT",         "threshold": "BLOCK_NONE"},
+                            {"category": "HARM_CATEGORY_SEXUALLY_EXPLICIT",  "threshold": "BLOCK_NONE"},
+                            {"category": "HARM_CATEGORY_DANGEROUS_CONTENT",  "threshold": "BLOCK_NONE"},
+                        ],
+                    )
+                return (_resp.text or "").strip()
+
+            log_fn("info", f"[{video_path.name}] Generating title with AI ({used_model}, attempt {attempt+1}/{tracker.max_attempts})...")
+            try:
+                _raw = _invoke_title_gen(used_model)
+            except Exception as gen_exc:
+                err_kind, _, _ = classify_gemini_error(gen_exc)
+                if (
+                    err_kind == "overload"
+                    and tracker.fallback_model
+                    and used_model != tracker.fallback_model
+                    and not stop_event.is_set()
+                ):
+                    log_fn("warn", f"⚡ [{video_path.name}] {used_model} quá tải (503) — thử ngay {tracker.fallback_model} trên file đã upload…")
+                    tracker.wait(1.0, stop_event)
+                    if stop_event.is_set():
+                        raise InterruptedError("Stopped by user.")
+                    used_model = tracker.fallback_model
+                    tracker.active_model = tracker.fallback_model
+                    _raw = _invoke_title_gen(used_model)
+                else:
+                    raise
 
             import re as _re2
             _first_line = next(
@@ -1501,28 +1446,16 @@ def _gemini_generate_video_title(
             return None, "Stopped by user"
         except Exception as exc:
             last_exc = exc
-            err_str = str(exc)
-            err_lower = err_str.lower()
-            is_quota = any(kw in err_lower for kw in (
-                "quota", "429", "rate limit",
-                "resource_exhausted", "too many requests",
-            ))
-            is_tcp = "10053" in err_str or "10054" in err_str
-            if is_quota:
-                rotator.penalize(key, KeyRotator.COOLDOWN_RATE_LIMIT)
-                label = f"quota ({KeyRotator.COOLDOWN_RATE_LIMIT:.0f}s cooldown)"
-            elif is_tcp:
-                rotator.penalize(key, KeyRotator.COOLDOWN_TCP)
-                label = f"TCP error ({KeyRotator.COOLDOWN_TCP:.0f}s cooldown)"
-            else:
-                rotator.penalize(key, KeyRotator.COOLDOWN_GENERIC)
-                label = "error"
+            info = tracker.on_error(exc)
+            rotator.penalize(key, info["cooldown"])
 
-            if attempt < n_keys - 1:
-                log_fn("warn", f"[{video_path.name}] Attempt {attempt+1}/{n_keys} failed [{label}]: {str(exc)[:60]} — trying next key…")
-                time.sleep(0.5)
+            if tracker.has_more(attempt):
+                log_fn("warn", f"[{video_path.name}] Attempt {attempt+1}/{tracker.max_attempts} failed [{info['label']}] ({used_model}): {str(exc)[:60]} — trying next key…")
+                if info["switched_to"]:
+                    log_fn("warn", f"⚡ [{video_path.name}] {info['switched_from']} quá tải (503) — tự động chuyển dự phòng sang {info['switched_to']}…")
+                tracker.wait(info["delay"], stop_event)
             else:
-                log_fn("error", f"[{video_path.name}] All {n_keys} API keys failed title gen: {exc}")
+                log_fn("error", f"[{video_path.name}] All {tracker.max_attempts} attempt(s) across {n_keys} API key(s) failed title gen: {exc}")
 
         finally:
             rotator.release(key)
@@ -1531,6 +1464,7 @@ def _gemini_generate_video_title(
                     delete_remote(client, sdk, remote, _make_logger(log_fn))
                 except Exception:
                     pass
+        attempt += 1
 
     return None, str(last_exc) if last_exc else "Failed to generate title"
 
@@ -1920,7 +1854,7 @@ def cut_candidate_clip(req: Dict[str, Any]):
     yt_code_val = ""
     if is_yt:
         yt_title = getattr(app_state, "yt_metadata", {}).get(video_path_str, {}).get("title") or "yt_clip"
-        prefix = app_state.config.get("youtube_code_prefix", "COP")
+        prefix = _sanitize_code_prefix(app_state.config.get("youtube_code_prefix", "COP"), default="COP")
         yt_rec = yt_history_manager.register_or_get(
             video_path_str,
             title=yt_title,
@@ -1991,7 +1925,7 @@ def cut_candidate_clip(req: Dict[str, Any]):
         "clip_path":  str(dst),
         "path":       str(dst),
         "name":       dst.name,
-        "title":      final_title,
+        "title":      _edit_title(final_title),
         "source":     video_path_str if is_yt else v_path.name,
         "asset_code": full_clip_code or yt_code_val,
         "start_time": start_ts,
@@ -2077,7 +2011,7 @@ def clip_preview(path: str, start: float = 0.0, dur: float = 16.0):
         raise HTTPException(status_code=404, detail="File not found.")
 
     dur = max(1.0, min(dur, 120.0))
-    cache_key = f"{p}|{start:.1f}"
+    cache_key = f"{p}|{start:.1f}|{dur:.0f}"
 
     # 1. Fast path: serve pre-cut file from cache (browser-cached for instant replay)
     with _PREVIEW_CACHE_LOCK:
@@ -2154,15 +2088,11 @@ def get_clip_thumbnail(path: str, start: float = 0.0):
 
 @app.get("/api/clip/stream_preview")
 async def stream_clip_preview(path: str, start: float = 0.0, dur: float = 16.0):
-    """Stream a clip segment directly from source video via FFmpeg pipe.
+    """Serve a browser-universal H.264 preview clip with full Range/seek support.
 
-    Guaranteed ~100-200ms response regardless of analysis load:
-    - Cache hit  → FileResponse (fastest, supports browser seek/range)
-    - Cache miss → FFmpeg frag-MP4 pipe → browser starts playing immediately
-      No disk write needed; fragmented MP4 is playable as it streams.
-
-    FFmpeg runs at ABOVE_NORMAL_PRIORITY so it beats all background analysis
-    and proxy-encode processes for CPU and I/O scheduling.
+    Previously used raw `-ss (start - 0.5) -i ... -ss 0.5 -c copy pipe:1`, which
+    discarded initial keyframes or streamed non-H.264 codecs (HEVC/10-bit/AV1) so audio
+    played while video stayed black or frozen on the first frame.
     """
     if path.startswith(("http://", "https://")):
         raise HTTPException(status_code=400, detail="YouTube clips use the embedded player, not stream preview.")
@@ -2173,8 +2103,8 @@ async def stream_clip_preview(path: str, start: float = 0.0, dur: float = 16.0):
 
     dur = max(1.0, min(dur, 120.0))
 
-    # ── Fast path: pre-cut cache file exists ──────────────────────────────────
-    cache_key = f"{p}|{start:.1f}"
+    # ── Fast path: pre-cut cache file exists (matching key includes duration) ─
+    cache_key = f"{p}|{start:.1f}|{dur:.0f}"
     with _PREVIEW_CACHE_LOCK:
         cached = _PREVIEW_CACHE.get(cache_key)
     if cached and cached.exists() and cached.stat().st_size > 500:
@@ -2183,49 +2113,16 @@ async def stream_clip_preview(path: str, start: float = 0.0, dur: float = 16.0):
             headers={"Cache-Control": "public, max-age=86400", "Accept-Ranges": "bytes"},
         )
 
-    # ── Streaming path: pipe FFmpeg output directly to browser ────────────────
-    # frag_keyframe+empty_moov: no moov atom needed at start → browser can decode
-    # chunks as they arrive, giving near-instant playback start.
-    _NO_WIN   = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    _ABOVE    = 0x00008000  # ABOVE_NORMAL_PRIORITY_CLASS — beats analysis/proxy processes
-    cmd = [
-        FFMPEG,
-        "-ss", str(max(0.0, start - 0.5)),  # seek 0.5s early for clean keyframe
-        "-i", str(p),
-        "-ss", "0.5",                        # trim the 0.5s pre-seek buffer
-        "-t", str(dur),
-        "-c", "copy",
-        "-movflags", "frag_keyframe+empty_moov+faststart",
-        "-f", "mp4",
-        "pipe:1",
-    ]
-
-    async def _generate():
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL,
-            creationflags=_NO_WIN | _ABOVE,
+    # Generate normalized browser-safe H.264/AAC faststart clip in worker thread
+    # (deduplicated via _PREVIEW_IN_FLIGHT if background precut is already running).
+    out = await asyncio.to_thread(_precut_preview, p, start, dur, False)
+    if out and out.exists() and out.stat().st_size > 500:
+        return FileResponse(
+            str(out), media_type="video/mp4",
+            headers={"Cache-Control": "public, max-age=86400", "Accept-Ranges": "bytes"},
         )
-        try:
-            while True:
-                chunk = await proc.stdout.read(65536)  # 64 KB chunks
-                if not chunk:
-                    break
-                yield chunk
-        finally:
-            if proc.returncode is None:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
-            await proc.wait()
 
-    return StreamingResponse(
-        _generate(),
-        media_type="video/mp4",
-        headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
-    )
+    raise HTTPException(status_code=500, detail="Failed to generate preview stream.")
 
 
 
@@ -2274,6 +2171,11 @@ class AddEditRequest(BaseModel):
     suggested_titles: List[str] = []
     state: Dict[str, Any] = {}
 
+def _edit_title(title: Optional[str]) -> str:
+    # User may opt out of carrying the AI title into the Edit queue; suggested_titles stay.
+    return (title or "") if app_state.config.get("send_title_to_edit", True) else ""
+
+
 @app.post("/api/edit_queue/add")
 def add_to_edit_queue(req: AddEditRequest):
     """Called by 'Send to Edit & Export' button — adds already-cut clip to Tab 2 queue."""
@@ -2284,8 +2186,9 @@ def add_to_edit_queue(req: AddEditRequest):
         "clip_path": str(p),
         "path":      str(p),   # alias so both keys work
         "name":      p.name,
-        "title":     req.title,
+        "title":     _edit_title(req.title),
         "suggested_titles": req.suggested_titles,
+        "exported":  False,
         "state":     req.state or {},
     }
     with STATE_LOCK:
@@ -2430,6 +2333,8 @@ def _prepare_video_cut_tasks(
     trim_start_offset: float = 0.0,
     trim_duration: Optional[float] = None,
     mode: str = "short",
+    cancel_event: Optional[threading.Event] = None,
+    on_task_start: Optional[Callable[[str], None]] = None,
 ) -> Tuple[List[Any], str]:
     """Prepare per-candidate cut/download callables for a video while registering asset_code deterministically."""
     is_yt = isinstance(video_path, str) and video_path.startswith(("http://", "https://"))
@@ -2467,7 +2372,7 @@ def _prepare_video_cut_tasks(
                         yt_title = info.get("title", "yt_clip")
             except Exception:
                 pass
-        prefix = app_state.config.get("youtube_code_prefix", "COP")
+        prefix = _sanitize_code_prefix(app_state.config.get("youtube_code_prefix", "COP"), default="COP")
         out_f = str(raw_dir.parent if raw_dir else Path("output_clips"))
         yt_rec = yt_history_manager.register_or_get(
             video_path,
@@ -2489,13 +2394,16 @@ def _prepare_video_cut_tasks(
     for idx, chosen in enumerate(candidates):
         def _make_task(_idx=idx, _chosen=chosen):
             def _run_cut() -> Optional[Dict[str, Any]]:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise InterruptedError("Đã dừng tải/cắt theo yêu cầu.")
+
                 start_ts = (
                     _chosen.get("start_time")
                     or _chosen.get("start_ts")
                     or "00:00:00"
                 )
                 cand_dur = float(_chosen.get("clip_duration") or CLIP_DURATION)
-                if mode == "story" and cand_dur != CLIP_DURATION:
+                if mode in STORY_RANGES and cand_dur != CLIP_DURATION:
                     base_dur = cand_dur
                 elif trim_duration and trim_duration > 0:
                     base_dur = float(trim_duration)
@@ -2537,8 +2445,15 @@ def _prepare_video_cut_tasks(
                 else:
                     dst = raw_dir / f"{stem}_clip{clip_num}_{start_ts.replace(':', '-')}.mp4"
 
+                if on_task_start is not None:
+                    on_task_start(dst.name)
+
+                pre_existed = dst.exists() and dst.stat().st_size >= 1000
+
                 # Cut / download clip if not already exists on disk with valid size
-                if not dst.exists() or dst.stat().st_size < 1000:
+                if not pre_existed:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise InterruptedError("Đã dừng tải/cắt theo yêu cầu.")
                     app_state.log(f"✂️  [Cắt cảnh - 3 luồng] #{_idx+1} ({start_ts}) → {dst.name}", "info")
                     if is_yt:
                         end_sec = start_sec + dur
@@ -2558,14 +2473,46 @@ def _prepare_video_cut_tasks(
                                 cookies_browser=cookie_browser,
                                 log=_log,
                                 vid_duration=vid_dur,
+                                cancel_event=cancel_event,
                             )
+                        except InterruptedError:
+                            if not pre_existed and dst.exists():
+                                try:
+                                    dst.unlink()
+                                except Exception:
+                                    pass
+                            raise
                         except Exception as exc:
+                            if cancel_event is not None and cancel_event.is_set():
+                                if not pre_existed and dst.exists():
+                                    try:
+                                        dst.unlink()
+                                    except Exception:
+                                        pass
+                                raise InterruptedError("Đã dừng tải/cắt theo yêu cầu.") from exc
                             app_state.log(f"❌ Tải đoạn #{_idx+1} ({dst.name}) thất bại: {exc}", "error")
                             return None
                     else:
                         try:
-                            cut_clip_exact(v_path, start_ts, dst, _make_logger(_log), duration=dur)
+                            cut_clip_exact(
+                                v_path, start_ts, dst, _make_logger(_log),
+                                duration=dur, cancel_event=cancel_event,
+                            )
+                        except InterruptedError:
+                            if not pre_existed and dst.exists():
+                                try:
+                                    dst.unlink()
+                                except Exception:
+                                    pass
+                            raise
                         except Exception as exc:
+                            if cancel_event is not None and cancel_event.is_set():
+                                if not pre_existed and dst.exists():
+                                    try:
+                                        dst.unlink()
+                                    except Exception:
+                                        pass
+                                raise InterruptedError("Đã dừng tải/cắt theo yêu cầu.") from exc
                             app_state.log(f"❌ Cắt cảnh #{_idx+1} ({dst.name}) thất bại: {exc}", "error")
                             return None
 
@@ -2595,7 +2542,7 @@ def _prepare_video_cut_tasks(
                     "clip_path": str(dst),
                     "path":      str(dst),
                     "name":      dst.name,
-                    "title":     title1,
+                    "title":     _edit_title(title1),
                     "source":    video_path if is_yt else v_path.name,
                     "asset_code": full_clip_code or asset_code,
                     "start_time": start_ts,
@@ -2613,6 +2560,185 @@ def _prepare_video_cut_tasks(
     return tasks, v_label
 
 
+def _resolve_raw_cuts_dir() -> Path:
+    out_dir = Path(app_state.get_current_output_folder())
+    raw_dir = out_dir / "raw_cuts"
+    try:
+        raw_dir.mkdir(parents=True, exist_ok=True)
+        return raw_dir
+    except Exception as e:
+        app_state.log(f"⚠️ Không tạo được raw_cuts folder ({raw_dir}): {e} — dùng output_clips", "warn")
+        raw_dir = Path("output_clips") / "raw_cuts"
+        raw_dir.mkdir(parents=True, exist_ok=True)
+        return raw_dir
+
+
+def _make_bulk_cut_logger() -> Callable[..., None]:
+    def _log(*args, **kwargs):
+        if len(args) == 1:
+            app_state.log(str(args[0]), "info")
+        elif len(args) >= 2:
+            app_state.log(str(args[1]), str(args[0]))
+        elif "msg" in kwargs:
+            app_state.log(str(kwargs["msg"]), kwargs.get("level", "info"))
+    return _log
+
+
+def _execute_bulk_cut_tasks(
+    indexed_tasks: List[Tuple[int, Callable[[], Optional[Dict[str, Any]]]]],
+    run_cancel: threading.Event,
+    session_closed: threading.Event,
+    scope: str,
+) -> Dict[str, Any]:
+    """Run candidate cut/download tasks across 3 workers with live SSE progress and safe cancellation."""
+    total_tasks = len(indexed_tasks)
+    with STATE_LOCK:
+        app_state.bulk_cut_progress = {
+            "status": "cancelled" if run_cancel.is_set() else "running",
+            "completed": 0,
+            "added": 0,
+            "failed": 0,
+            "total": total_tasks,
+            "current": "Đang dừng tải/cắt…" if run_cancel.is_set() else f"Đang xử lý 0/{total_tasks} cảnh…",
+            "scope": scope,
+        }
+        init_snap = dict(app_state.bulk_cut_progress)
+    _sse_bus.push("bulk_cut_changed", init_snap)
+
+    if run_cancel.is_set() or total_tasks == 0:
+        return {
+            "entries": [],
+            "successful_videos": set(),
+            "completed": 0,
+            "total": total_tasks,
+            "cancelled": run_cancel.is_set(),
+        }
+
+    def _worker(order_idx: int, v_i: int, fn: Callable[[], Optional[Dict[str, Any]]]):
+        if run_cancel.is_set() or session_closed.is_set():
+            return order_idx, v_i, None, True
+        try:
+            entry = fn()
+        except InterruptedError:
+            return order_idx, v_i, None, True
+
+        with STATE_LOCK:
+            if session_closed.is_set():
+                return order_idx, v_i, None, True
+            app_state.bulk_cut_progress["completed"] += 1
+            if entry is not None:
+                app_state.bulk_cut_progress["added"] += 1
+                app_state.bulk_cut_progress["current"] = entry["name"]
+                batch_id = app_state.active_batch_id
+                if batch_id and batch_id in app_state.batches:
+                    entry["batch_id"] = batch_id
+                dst_str = entry["clip_path"]
+                app_state.edit_queue = [
+                    e for e in app_state.edit_queue
+                    if (e.get("clip_path") or e.get("path")) != dst_str
+                ]
+                app_state.edit_queue.append(entry)
+            else:
+                app_state.bulk_cut_progress["failed"] += 1
+            snap = dict(app_state.bulk_cut_progress)
+
+        if entry is not None:
+            _sse_bus.push("queue_changed", {"action": "add", "name": entry["name"]})
+        _sse_bus.push("bulk_cut_changed", snap)
+        return order_idx, v_i, entry, False
+
+    pool = ThreadPoolExecutor(max_workers=min(3, max(1, total_tasks)))
+    futures = {
+        pool.submit(_worker, order_idx, v_i, fn): order_idx
+        for order_idx, (v_i, fn) in enumerate(indexed_tasks)
+    }
+    pending = set(futures.keys())
+    completed_results: List[Tuple[int, int, Optional[Dict[str, Any]], bool]] = []
+    cancelled_now = False
+
+    try:
+        while pending:
+            if run_cancel.is_set():
+                cancelled_now = True
+                for f in list(pending):
+                    f.cancel()
+                # Allow in-flight workers briefly to exit cleanly and record any completed clips
+                done_grace, _ = _futures_wait(pending, timeout=2.0)
+                pending -= done_grace
+                for f in done_grace:
+                    if not f.cancelled():
+                        try:
+                            completed_results.append(f.result())
+                        except Exception:
+                            pass
+                with STATE_LOCK:
+                    session_closed.set()
+                break
+
+            done, pending = _futures_wait(
+                pending, timeout=0.15, return_when=FIRST_COMPLETED
+            )
+            for f in done:
+                if not f.cancelled():
+                    try:
+                        completed_results.append(f.result())
+                    except Exception:
+                        pass
+    finally:
+        pool.shutdown(wait=not cancelled_now, cancel_futures=True)
+
+    completed_results.sort(key=lambda item: item[0])
+    all_added: List[Dict[str, Any]] = []
+    successful_videos = set()
+    for _order_idx, v_i, entry, _was_cancelled in completed_results:
+        if entry is not None:
+            all_added.append(entry)
+            successful_videos.add(v_i)
+
+    was_cancelled = cancelled_now or run_cancel.is_set()
+
+    with STATE_LOCK:
+        if all_added:
+            added_paths = {e["clip_path"] for e in all_added}
+            prior_queue = [
+                e for e in app_state.edit_queue
+                if (e.get("clip_path") or e.get("path")) not in added_paths
+            ]
+            app_state.edit_queue = prior_queue + all_added
+        elif scope == "single_video" and not was_cancelled:
+            app_state.save_session()
+
+        completed_count = int(app_state.bulk_cut_progress.get("completed", len(all_added)))
+        final_status = "cancelled" if was_cancelled else "done"
+        final_current = (
+            f"Đã dừng ({len(all_added)}/{total_tasks} cảnh)"
+            if was_cancelled
+            else f"Hoàn tất {len(all_added)}/{total_tasks} cảnh"
+        )
+        app_state.bulk_cut_progress = {
+            "status": final_status,
+            "completed": completed_count,
+            "added": len(all_added),
+            "failed": int(app_state.bulk_cut_progress.get("failed", 0)),
+            "total": total_tasks,
+            "current": final_current,
+            "scope": scope,
+        }
+        final_snap = dict(app_state.bulk_cut_progress)
+
+    _sse_bus.push("bulk_cut_changed", final_snap)
+    if all_added:
+        _sse_bus.push("queue_changed", {"action": "batch_add", "count": len(all_added)})
+
+    return {
+        "entries": all_added,
+        "successful_videos": successful_videos,
+        "completed": completed_count,
+        "total": total_tasks,
+        "cancelled": was_cancelled,
+    }
+
+
 def _cut_and_queue_video_candidates(
     video_path: Any,
     raw_dir: Path,
@@ -2620,6 +2746,8 @@ def _cut_and_queue_video_candidates(
     trim_start_offset: float = 0.0,
     trim_duration: Optional[float] = None,
     mode: str = "short",
+    cancel_event: Optional[threading.Event] = None,
+    on_task_start: Optional[Callable[[str], None]] = None,
 ) -> Tuple[List[Dict[str, Any]], str]:
     """Helper to cut and queue all candidates for a specific video into Tab 2 edit queue using 3 parallel threads."""
     tasks, v_label = _prepare_video_cut_tasks(
@@ -2629,170 +2757,257 @@ def _cut_and_queue_video_candidates(
         trim_start_offset=trim_start_offset,
         trim_duration=trim_duration,
         mode=mode,
+        cancel_event=cancel_event,
+        on_task_start=on_task_start,
     )
     if not tasks:
         return [], v_label
 
-    if len(tasks) > 1:
-        app_state.log(f"🚀 Đang tải/cắt song song {len(tasks)} phân cảnh của '{v_label}' (3 luồng cùng lúc)...", "info")
-        with ThreadPoolExecutor(max_workers=min(3, len(tasks))) as pool:
-            results = list(pool.map(lambda fn: fn(), tasks))
-    else:
-        results = [tasks[0]()]
+    run_cancel = cancel_event or threading.Event()
+    session_closed = threading.Event()
+    res = _execute_bulk_cut_tasks(
+        [(0, t_fn) for t_fn in tasks],
+        run_cancel=run_cancel,
+        session_closed=session_closed,
+        scope="single_video",
+    )
+    return res["entries"], v_label
 
-    added_entries = [entry for entry in results if entry is not None]
-    if added_entries:
+
+@app.get("/api/candidates/bulk_cut_status")
+def get_bulk_cut_status():
+    """Return live progress snapshot for bulk scene cutting/downloading."""
+    with STATE_LOCK:
+        return dict(app_state.bulk_cut_progress)
+
+
+@app.post("/api/candidates/stop_bulk_cut")
+def stop_bulk_cut():
+    """Cancel an active bulk scene cutting/downloading run while preserving completed clips."""
+    app_state.bulk_cut_cancel_event.set()
+    with STATE_LOCK:
+        if app_state.bulk_cut_progress.get("status") == "running":
+            app_state.bulk_cut_progress["status"] = "stopping"
+            app_state.bulk_cut_progress["current"] = "Đang dừng tải/cắt…"
+        snap = dict(app_state.bulk_cut_progress)
+    _sse_bus.push("bulk_cut_changed", snap)
+    app_state.log("⏹ Đã nhận lệnh dừng cắt/tải cảnh hàng loạt từ người dùng.", "warn")
+    return snap
+
+
+def _make_task_start_cb(
+    run_cancel: threading.Event,
+    session_closed: threading.Event,
+) -> Callable[[str], None]:
+    def _on_task_start(clip_name: str) -> None:
+        if run_cancel.is_set() or session_closed.is_set():
+            return
         with STATE_LOCK:
-            batch_id = app_state.active_batch_id
-            for entry in added_entries:
-                if batch_id and batch_id in app_state.batches:
-                    entry["batch_id"] = batch_id
-                dst_str = entry["clip_path"]
-                app_state.edit_queue = [e for e in app_state.edit_queue if (e.get("clip_path") or e.get("path")) != dst_str]
-                app_state.edit_queue.append(entry)
-
-    return added_entries, v_label
+            if (
+                session_closed.is_set()
+                or run_cancel.is_set()
+                or app_state.bulk_cut_progress.get("status") != "running"
+            ):
+                return
+            app_state.bulk_cut_progress["current"] = f"Đang xử lý: {clip_name}"
+            snap = dict(app_state.bulk_cut_progress)
+        _sse_bus.push("bulk_cut_changed", snap)
+    return _on_task_start
 
 
 @app.post("/api/candidates/send_all_to_edit")
 def send_all_candidates_to_edit(req: SendAllCandidatesRequest):
     """Batch cut and transfer ALL candidates for a video into Tab 2 edit queue using Title #1 (3 parallel threads)."""
-    out_dir = Path(app_state.get_current_output_folder())
-    raw_dir = out_dir / "raw_cuts"
+    if not app_state.bulk_cut_lock.acquire(blocking=False):
+        raise HTTPException(status_code=409, detail="Đang có tiến trình cắt/tải hàng loạt đang chạy.")
+
     try:
-        raw_dir.mkdir(parents=True, exist_ok=True)
-    except Exception as e:
-        app_state.log(f"⚠️ Không tạo được raw_cuts folder ({raw_dir}): {e} — dùng output_clips", "warn")
-        raw_dir = Path("output_clips") / "raw_cuts"
-        raw_dir.mkdir(parents=True, exist_ok=True)
+        raw_dir = _resolve_raw_cuts_dir()
+        _log = _make_bulk_cut_logger()
+        run_cancel = threading.Event()
+        session_closed = threading.Event()
+        app_state.bulk_cut_cancel_event = run_cancel
+        _on_task_start = _make_task_start_cb(run_cancel, session_closed)
 
-    def _log(*args, **kwargs):
-        if len(args) == 1:
-            app_state.log(str(args[0]), "info")
-        elif len(args) >= 2:
-            app_state.log(str(args[1]), str(args[0]))
-        elif "msg" in kwargs:
-            app_state.log(str(kwargs["msg"]), kwargs.get("level", "info"))
+        tasks, v_label = _prepare_video_cut_tasks(
+            req.video_path,
+            raw_dir,
+            _log,
+            trim_start_offset=req.trim_start_offset,
+            trim_duration=req.trim_duration,
+            mode=req.mode,
+            cancel_event=run_cancel,
+            on_task_start=_on_task_start,
+        )
+        if not tasks and not v_label:
+            is_yt = isinstance(req.video_path, str) and req.video_path.startswith(("http://", "https://"))
+            v_path = _safe_resolve_path(req.video_path) if not is_yt else None
+            if not is_yt and (not v_path or not v_path.exists()):
+                raise HTTPException(status_code=404, detail=f"Source video not found: {req.video_path}")
+            raise HTTPException(status_code=400, detail="Video chưa có candidates phân tích xong.")
 
-    added_entries, v_label = _cut_and_queue_video_candidates(
-        req.video_path,
-        raw_dir,
-        _log,
-        trim_start_offset=req.trim_start_offset,
-        trim_duration=req.trim_duration,
-        mode=req.mode,
-    )
-    if not added_entries and not v_label:
-        is_yt = isinstance(req.video_path, str) and req.video_path.startswith(("http://", "https://"))
-        v_path = _safe_resolve_path(req.video_path) if not is_yt else None
-        if not is_yt and (not v_path or not v_path.exists()):
-            raise HTTPException(status_code=404, detail=f"Source video not found: {req.video_path}")
-        raise HTTPException(status_code=400, detail="Video chưa có candidates phân tích xong.")
+        app_state.log(f"🚀 Đang tải/cắt song song {len(tasks)} phân cảnh của '{v_label}' (3 luồng cùng lúc)...", "info")
+        res = _execute_bulk_cut_tasks(
+            [(0, t_fn) for t_fn in tasks],
+            run_cancel=run_cancel,
+            session_closed=session_closed,
+            scope="single_video",
+        )
+        added_entries = res["entries"]
+        if res["cancelled"]:
+            app_state.log(
+                f"⏹ Đã dừng cắt/tải '{v_label}': giữ lại {len(added_entries)}/{res['total']} cảnh đã hoàn tất.",
+                "warn",
+            )
+            return {
+                "status": "cancelled",
+                "cancelled": True,
+                "added_count": len(added_entries),
+                "completed": res["completed"],
+                "total": res["total"],
+                "entries": added_entries,
+            }
 
-    with STATE_LOCK:
-        app_state.save_session()
-
-    _sse_bus.push("queue_changed", {"action": "batch_add", "count": len(added_entries)})
-    app_state.log(f"⚡ Đã chuyển {len(added_entries)} cảnh của '{v_label}' sang Tab 2 (Title #1)", "ok")
-    return {"status": "ok", "added_count": len(added_entries), "entries": added_entries}
+        app_state.log(f"⚡ Đã chuyển {len(added_entries)} cảnh của '{v_label}' sang Tab 2 (Title #1)", "ok")
+        return {
+            "status": "ok",
+            "added_count": len(added_entries),
+            "completed": res["completed"],
+            "total": res["total"],
+            "entries": added_entries,
+        }
+    finally:
+        app_state.bulk_cut_lock.release()
 
 
 @app.post("/api/candidates/send_all_videos_to_edit")
 def send_all_videos_candidates_to_edit(req: Optional[SendAllVideosRequest] = None):
     """Batch cut and transfer ALL candidates across ALL videos in list into Tab 2 edit queue using 3 parallel threads."""
-    out_dir = Path(app_state.get_current_output_folder())
-    raw_dir = out_dir / "raw_cuts"
+    if not app_state.bulk_cut_lock.acquire(blocking=False):
+        raise HTTPException(status_code=409, detail="Đang có tiến trình cắt/tải hàng loạt đang chạy.")
+
     try:
-        raw_dir.mkdir(parents=True, exist_ok=True)
-    except Exception as e:
-        app_state.log(f"⚠️ Không tạo được raw_cuts folder ({raw_dir}): {e} — dùng output_clips", "warn")
-        raw_dir = Path("output_clips") / "raw_cuts"
-        raw_dir.mkdir(parents=True, exist_ok=True)
+        raw_dir = _resolve_raw_cuts_dir()
+        _log = _make_bulk_cut_logger()
 
-    def _log(*args, **kwargs):
-        if len(args) == 1:
-            app_state.log(str(args[0]), "info")
-        elif len(args) >= 2:
-            app_state.log(str(args[1]), str(args[0]))
-        elif "msg" in kwargs:
-            app_state.log(str(kwargs["msg"]), kwargs.get("level", "info"))
+        videos_list = list(app_state.video_files)
+        total_videos = len(videos_list)
 
-    videos_list = list(app_state.video_files)
-    total_videos = len(videos_list)
+        if total_videos == 0:
+            raise HTTPException(status_code=400, detail="Danh sách video hiện đang trống.")
 
-    if total_videos == 0:
-        raise HTTPException(status_code=400, detail="Danh sách video hiện đang trống.")
+        offset = req.trim_start_offset if req else 0.0
+        dur = req.trim_duration if req else None
+        mode = req.mode if req else "short"
 
-    offset = req.trim_start_offset if req else 0.0
-    dur = req.trim_duration if req else None
-    mode = req.mode if req else "short"
+        run_cancel = threading.Event()
+        session_closed = threading.Event()
+        app_state.bulk_cut_cancel_event = run_cancel
+        _on_task_start = _make_task_start_cb(run_cancel, session_closed)
 
-    # 1. Prepare all tasks across all videos in deterministic video order (registers asset codes sequentially)
-    all_video_tasks: List[Tuple[int, Any]] = []
-    videos_with_tasks = set()
-    for v_idx, v in enumerate(videos_list):
-        tasks, _v_label = _prepare_video_cut_tasks(
-            v,
-            raw_dir,
-            _log,
-            trim_start_offset=offset,
-            trim_duration=dur,
-            mode=mode,
-        )
-        if tasks:
-            videos_with_tasks.add(v_idx)
-            for t_fn in tasks:
-                all_video_tasks.append((v_idx, t_fn))
+        with STATE_LOCK:
+            app_state.bulk_cut_progress = {
+                "status": "running",
+                "completed": 0,
+                "added": 0,
+                "failed": 0,
+                "total": 0,
+                "current": "Đang chuẩn bị danh sách cảnh…",
+                "scope": "all_videos",
+            }
+            prep_snap = dict(app_state.bulk_cut_progress)
+        _sse_bus.push("bulk_cut_changed", prep_snap)
 
-    if not all_video_tasks:
-        raise HTTPException(status_code=400, detail="Chưa có video nào có cảnh (candidates) được phân tích xong.")
+        # 1. Prepare all tasks across all videos in deterministic video order (registers asset codes sequentially)
+        all_video_tasks: List[Tuple[int, Any]] = []
+        videos_with_tasks = set()
+        for v_idx, v in enumerate(videos_list):
+            if run_cancel.is_set():
+                break
+            tasks, _v_label = _prepare_video_cut_tasks(
+                v,
+                raw_dir,
+                _log,
+                trim_start_offset=offset,
+                trim_duration=dur,
+                mode=mode,
+                cancel_event=run_cancel,
+                on_task_start=_on_task_start,
+            )
+            if tasks:
+                videos_with_tasks.add(v_idx)
+                for t_fn in tasks:
+                    all_video_tasks.append((v_idx, t_fn))
 
-    app_state.log(
-        f"🚀 Bắt đầu tải/cắt song song {len(all_video_tasks)} phân cảnh từ {len(videos_with_tasks)}/{total_videos} video (3 luồng cùng lúc)...",
-        "info",
-    )
-
-    # 2. Run all candidate downloads/cuts across 3 concurrent worker threads
-    def _exec_indexed(item_tuple: Tuple[int, Any]) -> Tuple[int, Optional[Dict[str, Any]]]:
-        v_i, fn = item_tuple
-        entry = fn()
-        if entry is not None:
-            # Push live update so Tab 2 UI sees clips arriving in real time
+        if run_cancel.is_set() and not all_video_tasks:
             with STATE_LOCK:
-                batch_id = app_state.active_batch_id
-                if batch_id and batch_id in app_state.batches:
-                    entry["batch_id"] = batch_id
-                dst_str = entry["clip_path"]
-                app_state.edit_queue = [e for e in app_state.edit_queue if (e.get("clip_path") or e.get("path")) != dst_str]
-                app_state.edit_queue.append(entry)
-            _sse_bus.push("queue_changed", {"action": "add", "name": entry["name"]})
-        return v_i, entry
+                app_state.bulk_cut_progress["status"] = "cancelled"
+                app_state.bulk_cut_progress["current"] = "Đã dừng (0/0 cảnh)"
+                cancel_snap = dict(app_state.bulk_cut_progress)
+            _sse_bus.push("bulk_cut_changed", cancel_snap)
+            return {
+                "status": "cancelled",
+                "cancelled": True,
+                "added_count": 0,
+                "completed": 0,
+                "total": 0,
+                "entries": [],
+                "processed_videos": 0,
+            }
 
-    with ThreadPoolExecutor(max_workers=min(3, len(all_video_tasks))) as pool:
-        indexed_results = list(pool.map(_exec_indexed, all_video_tasks))
+        if not all_video_tasks:
+            with STATE_LOCK:
+                app_state.bulk_cut_progress = {
+                    "status": "idle", "completed": 0, "added": 0, "failed": 0,
+                    "total": 0, "current": "", "scope": "",
+                }
+            _sse_bus.push("bulk_cut_changed", dict(app_state.bulk_cut_progress))
+            raise HTTPException(status_code=400, detail="Chưa có video nào có cảnh (candidates) được phân tích xong.")
 
-    all_added: List[Dict[str, Any]] = []
-    successful_videos = set()
-    for v_i, entry in indexed_results:
-        if entry is not None:
-            all_added.append(entry)
-            successful_videos.add(v_i)
+        app_state.log(
+            f"🚀 Bắt đầu tải/cắt song song {len(all_video_tasks)} phân cảnh từ {len(videos_with_tasks)}/{total_videos} video (3 luồng cùng lúc)...",
+            "info",
+        )
 
-    processed_videos = len(successful_videos)
+        # 2. Run all candidate downloads/cuts across 3 concurrent worker threads
+        res = _execute_bulk_cut_tasks(
+            all_video_tasks,
+            run_cancel=run_cancel,
+            session_closed=session_closed,
+            scope="all_videos",
+        )
+        all_added = res["entries"]
+        processed_videos = len(res["successful_videos"])
 
-    if not all_added:
-        raise HTTPException(status_code=400, detail="Không tải/cắt thành công cảnh nào. Vui lòng kiểm tra log.")
+        if res["cancelled"]:
+            app_state.log(
+                f"⏹ Đã dừng cắt/tải hàng loạt: giữ lại {len(all_added)}/{res['total']} cảnh của {processed_videos}/{total_videos} video trong Tab 2.",
+                "warn",
+            )
+            return {
+                "status": "cancelled",
+                "cancelled": True,
+                "added_count": len(all_added),
+                "completed": res["completed"],
+                "total": res["total"],
+                "entries": all_added,
+                "processed_videos": processed_videos,
+            }
 
-    # 3. Ensure final edit_queue preserves exact deterministic order (all_added order)
-    with STATE_LOCK:
-        added_paths = {e["clip_path"] for e in all_added}
-        prior_queue = [e for e in app_state.edit_queue if (e.get("clip_path") or e.get("path")) not in added_paths]
-        app_state.edit_queue = prior_queue + all_added
-        app_state.save_session()
+        if not all_added:
+            raise HTTPException(status_code=400, detail="Không tải/cắt thành công cảnh nào. Vui lòng kiểm tra log.")
 
-    _sse_bus.push("queue_changed", {"action": "batch_add", "count": len(all_added)})
-    app_state.log(f"✅ Hoàn tất cắt 3 luồng: Đã chuyển {len(all_added)} cảnh của {processed_videos}/{total_videos} video sang Tab 2!", "ok")
-    return {"status": "ok", "added_count": len(all_added), "entries": all_added, "processed_videos": processed_videos}
+        app_state.log(f"✅ Hoàn tất cắt 3 luồng: Đã chuyển {len(all_added)} cảnh của {processed_videos}/{total_videos} video sang Tab 2!", "ok")
+        return {
+            "status": "ok",
+            "added_count": len(all_added),
+            "completed": res["completed"],
+            "total": res["total"],
+            "entries": all_added,
+            "processed_videos": processed_videos,
+        }
+    finally:
+        app_state.bulk_cut_lock.release()
 
 class UpdateEditRequest(BaseModel):
     index: int
@@ -2827,85 +3042,7 @@ def update_edit_queue_item(req: UpdateEditRequest):
         raise HTTPException(status_code=404, detail="Edit queue item not found")
 
 
-# ── Batch Management Endpoints ───────────────────────────────────────────────
-
-class BatchCreateRequest(BaseModel):
-    name: str = "Cụm mới"
-    output_folder: Optional[str] = None
-
-class BatchSwitchRequest(BaseModel):
-    batch_id: str
-
-class BatchRenameRequest(BaseModel):
-    batch_id: str
-    name: str
-
-class BatchFolderRequest(BaseModel):
-    batch_id: str
-    output_folder: str
-
-class BatchDeleteRequest(BaseModel):
-    batch_id: str
-
-@app.get("/api/batches")
-def get_batches():
-    with STATE_LOCK:
-        batch_list = []
-        for b_id, b_data in app_state.batches.items():
-            folder = b_data.get("output_folder") or app_state.get_current_output_folder(b_id)
-            batch_list.append({
-                "id": b_id,
-                "name": b_data.get("name", "Cụm"),
-                "output_folder": folder,
-                "count": len(b_data.get("items", [])),
-                "is_active": (b_id == app_state.active_batch_id)
-            })
-        return {
-            "batches": batch_list,
-            "active_batch_id": app_state.active_batch_id,
-            "total_clips": sum(len(b.get("items", [])) for b in app_state.batches.values())
-        }
-
-@app.post("/api/batches/create")
-def create_batch(req: BatchCreateRequest):
-    new_id = app_state.create_batch(name=req.name, output_folder=req.output_folder)
-    _sse_bus.push("batches_changed", {"action": "create", "id": new_id})
-    return {"status": "ok", "batch_id": new_id, "active_batch_id": app_state.active_batch_id}
-
-@app.post("/api/batches/switch")
-def switch_batch(req: BatchSwitchRequest):
-    if not app_state.switch_batch(req.batch_id):
-        raise HTTPException(status_code=404, detail="Batch not found")
-    _sse_bus.push("batches_changed", {"action": "switch", "id": req.batch_id})
-    return {"status": "ok", "active_batch_id": app_state.active_batch_id, "clips": list(app_state.edit_queue)}
-
-@app.post("/api/batches/rename")
-def rename_batch(req: BatchRenameRequest):
-    with STATE_LOCK:
-        if req.batch_id not in app_state.batches:
-            raise HTTPException(status_code=404, detail="Batch not found")
-        app_state.batches[req.batch_id]["name"] = req.name.strip() or "Cụm"
-        app_state.save_session()
-    _sse_bus.push("batches_changed", {"action": "rename", "id": req.batch_id})
-    return {"status": "ok"}
-
-@app.post("/api/batches/update_folder")
-def update_batch_folder(req: BatchFolderRequest):
-    with STATE_LOCK:
-        if req.batch_id not in app_state.batches:
-            raise HTTPException(status_code=404, detail="Batch not found")
-        app_state.batches[req.batch_id]["output_folder"] = req.output_folder.strip()
-        app_state.save_session()
-    _sse_bus.push("batches_changed", {"action": "update_folder", "id": req.batch_id})
-    return {"status": "ok"}
-
-@app.post("/api/batches/delete")
-def delete_batch(req: BatchDeleteRequest):
-    if not app_state.delete_batch(req.batch_id):
-        raise HTTPException(status_code=400, detail="Cannot delete last batch or batch not found")
-    _sse_bus.push("batches_changed", {"action": "delete", "id": req.batch_id})
-    return {"status": "ok", "active_batch_id": app_state.active_batch_id, "clips": list(app_state.edit_queue)}
-
+# Batch management routes moved to routers/batches.py
 
 # ── Preview Composite Generator ───────────────────────────────────────────────
 
@@ -3116,8 +3253,9 @@ def _cv2_render_preview(src_img: Image.Image, W: int, H: int, st: Dict[str, Any]
 
     curr_fgh = fg.shape[0]
     curr_fgw = fg.shape[1]
-    vx_px = int(float(st.get("video_x", 0)) * (W / 1080.0))
-    vy_px = int(float(st.get("video_y", 0)) * (W / 1080.0))
+    _DW, _DH = frame_dims(st)
+    vx_px = int(float(st.get("video_x", 0)) * (W / _DW))
+    vy_px = int(float(st.get("video_y", 0)) * (H / _DH))
     vy = int((H - curr_fgh / _rem_h) / 2 + vy_px + cpt * curr_fgh / _rem_h)
     vx = int((W - curr_fgw / _rem_w) / 2 + vx_px + cpl * curr_fgw / _rem_w)
 
@@ -3136,10 +3274,10 @@ def _cv2_render_preview(src_img: Image.Image, W: int, H: int, st: Dict[str, Any]
     # ── Blur Regions (OpenCV Gaussian Blur — instant) ────────────────────────
     for _box in st.get("blur_boxes", []):
         try:
-            bx = max(0, int(_box.get("x", 0) * (W / 1080.0)))
-            by = max(0, int(_box.get("y", 0) * (H / 1920.0)))
-            bw = max(2, int(_box.get("w", 100) * (W / 1080.0)))
-            bh = max(2, int(_box.get("h", 100) * (H / 1920.0)))
+            bx = max(0, int(_box.get("x", 0) * (W / _DW)))
+            by = max(0, int(_box.get("y", 0) * (H / _DH)))
+            bw = max(2, int(_box.get("w", 100) * (W / _DW)))
+            bh = max(2, int(_box.get("h", 100) * (H / _DH)))
             bw = min(bw, W - bx)
             bh = min(bh, H - by)
             if bw > 2 and bh > 2:
@@ -3206,7 +3344,8 @@ def _run_single_analysis(
     stop_event: threading.Event,
     log: Any,
     include_cta: bool = False,
-    mode: str = "short",   # "short" | "story"
+    mode: str = "short",   # "short" | "story" | "long"
+    clip_duration: Optional[int] = None,
 ):
     """
     Standalone replication of CliperApp._run_analysis logic.
@@ -3228,7 +3367,8 @@ def _run_single_analysis(
     result = None
     last_exc = None
     vid_dur_hint: Optional[float] = None
-    n_keys = len(rotator)
+    n_keys = max(1, len(rotator))
+    tracker = GeminiRetryTracker(model_name, n_keys)
 
     # ── Encode proxy/timelapse ONCE before any retry attempts ─────────────────
     # Previously this was inside the retry loop, causing re-encoding on every
@@ -3241,17 +3381,19 @@ def _run_single_analysis(
     ds_path, ds_cleanup, ds_speedup = _downsample_for_upload(video_path, _make_logger(log))
 
     try:
-      for attempt in range(n_keys):
+      attempt = 0
+      while attempt < tracker.max_attempts:
         if stop_event.is_set():
             app_state.video_results[norm_k] = {
                 "status": ST_ERROR, "candidates": [], "error": "Stopped"
             }
             return
 
-        key    = rotator.acquire()   # Least Connections: picks fewest-active, non-cooled key
-        remote = None
-        client = None
-        sdk    = None
+        key        = rotator.acquire()   # Round-Robin + Least Connections across keys
+        used_model = tracker.active_model
+        remote     = None
+        client     = None
+        sdk        = None
 
         try:
             client, sdk = build_client(key)
@@ -3264,32 +3406,67 @@ def _run_single_analysis(
             scaled_dur = (vid_dur_hint / ds_speedup) if vid_dur_hint else None
 
             min_score = float(app_state.config.get("min_viral_score", 6.0))
-            result = analyze_video(
-                client, sdk, remote,
-                video_path.name, _make_logger(log), stop_event,
-                vid_duration=scaled_dur,
-                model_name=model_name,
-                include_cta=include_cta,
-                mode=mode,
-                min_viral_score=min_score,
-            )
+            custom_tp = app_state.config.get("title_prompt")
+            try:
+                result = analyze_video(
+                    client, sdk, remote,
+                    video_path.name, _make_logger(log), stop_event,
+                    vid_duration=scaled_dur,
+                    model_name=used_model,
+                    include_cta=include_cta,
+                    mode=mode,
+                    min_viral_score=min_score,
+                    clip_duration=clip_duration,
+                    custom_title_prompt=custom_tp,
+                )
+            except Exception as first_exc:
+                err_kind, _, _ = classify_gemini_error(first_exc)
+                if (
+                    err_kind == "overload"
+                    and tracker.fallback_model
+                    and used_model != tracker.fallback_model
+                    and not stop_event.is_set()
+                ):
+                    log("warn", f"⚡ [{video_path.name}] {used_model} quá tải (503) — thử ngay {tracker.fallback_model} trên file đã upload…")
+                    tracker.wait(1.0, stop_event)
+                    if stop_event.is_set():
+                        raise InterruptedError("Stopped by user.")
+                    used_model = tracker.fallback_model
+                    tracker.active_model = tracker.fallback_model
+                    result = analyze_video(
+                        client, sdk, remote,
+                        video_path.name, _make_logger(log), stop_event,
+                        vid_duration=scaled_dur,
+                        model_name=used_model,
+                        include_cta=include_cta,
+                        mode=mode,
+                        min_viral_score=min_score,
+                        clip_duration=clip_duration,
+                        custom_title_prompt=custom_tp,
+                    )
+                else:
+                    raise
+
+            def _scale_cands_back(res_obj):
+                if ds_speedup != 1.0 and res_obj and res_obj.get("candidates"):
+                    for cand in res_obj["candidates"]:
+                        raw_ts = ts_to_seconds(cand.get("start_time", "00:00:00"))
+                        orig_s = raw_ts * ds_speedup
+                        h = int(orig_s // 3600)
+                        m = int((orig_s % 3600) // 60)
+                        s = int(orig_s % 60)
+                        cand["start_time"] = f"{h:02d}:{m:02d}:{s:02d}"
 
             # Scale timestamps from sped-up timeline back to original
-            if ds_speedup != 1.0 and result and result.get("candidates"):
-                for cand in result["candidates"]:
-                    raw_ts = ts_to_seconds(cand.get("start_time", "00:00:00"))
-                    orig_s = raw_ts * ds_speedup
-                    h = int(orig_s // 3600)
-                    m = int((orig_s % 3600) // 60)
-                    s = int(orig_s % 60)
-                    cand["start_time"] = f"{h:02d}:{m:02d}:{s:02d}"
+            _scale_cands_back(result)
 
             # Correction loop: retry with rejected timestamps feedback
             MAX_CORRECTIONS = 3
+            eff_short_dur = clip_duration or CLIP_DURATION
             for corr in range(MAX_CORRECTIONS):
                 raw_cands = result.get("candidates", [])
                 # Dùng min duration đúng theo mode khi kiểm tra max_t
-                _min_dur = MIN_STORY_DUR if mode == "story" else CLIP_DURATION
+                _min_dur = STORY_RANGES[mode][0] if mode in STORY_RANGES else eff_short_dur
                 max_t = max(0.0, (vid_dur_hint or float("inf")) - _min_dur)
                 invalid = [c for c in raw_cands
                            if not (0.0 <= ts_to_seconds(c.get("start_time", "99:00:00")) <= max_t)]
@@ -3307,11 +3484,16 @@ def _run_single_analysis(
                 result = analyze_video(
                     client, sdk, remote,
                     video_path.name, _make_logger(log), stop_event,
-                    vid_duration=vid_dur_hint,
+                    vid_duration=scaled_dur,
                     rejected_timestamps=rejected_ts,
+                    model_name=used_model,
+                    include_cta=include_cta,
                     mode=mode,
                     min_viral_score=min_score,
+                    clip_duration=clip_duration,
+                    custom_title_prompt=custom_tp,
                 )
+                _scale_cands_back(result)
 
         except InterruptedError:
             app_state.video_results[norm_k] = {
@@ -3321,30 +3503,16 @@ def _run_single_analysis(
 
         except Exception as exc:
             last_exc = exc
-            err_str  = str(exc)
-            err_lower = err_str.lower()
-            is_quota = any(kw in err_lower for kw in (
-                "quota", "429", "rate limit",
-                "resource_exhausted", "too many requests",
-            ))
-            is_tcp = "10053" in err_str or "10054" in err_str
+            info = tracker.on_error(exc)
+            rotator.penalize(key, info["cooldown"])
 
-            # Apply cooldown to the failed key so acquire() steers clear of it.
-            if is_quota:
-                rotator.penalize(key, KeyRotator.COOLDOWN_RATE_LIMIT)
-                label = f"quota ({KeyRotator.COOLDOWN_RATE_LIMIT:.0f}s cooldown)"
-            elif is_tcp:
-                rotator.penalize(key, KeyRotator.COOLDOWN_TCP)
-                label = f"TCP error ({KeyRotator.COOLDOWN_TCP:.0f}s cooldown)"
+            if tracker.has_more(attempt):
+                log("warn", f"[{video_path.name}] Attempt {attempt+1}/{tracker.max_attempts} failed [{info['label']}] ({used_model}): {str(exc)[:60]} — trying next key…")
+                if info["switched_to"]:
+                    log("warn", f"⚡ [{video_path.name}] {info['switched_from']} quá tải (503) — tự động chuyển dự phòng sang {info['switched_to']}…")
+                tracker.wait(info["delay"], stop_event)
             else:
-                rotator.penalize(key, KeyRotator.COOLDOWN_GENERIC)
-                label = "error"
-
-            if attempt < n_keys - 1:
-                log("warn", f"[{video_path.name}] Attempt {attempt+1}/{n_keys} failed [{label}]: {str(exc)[:60]} — trying next key…")
-                time.sleep(0.5)   # brief pause before next acquire; cooldown handles key selection
-            else:
-                log("error", f"[{video_path.name}] All {n_keys} API keys failed: {exc}")
+                log("error", f"[{video_path.name}] All {tracker.max_attempts} attempt(s) across {n_keys} API key(s) failed: {exc}")
                 app_state.video_results[norm_k] = {
                     "status": ST_ERROR, "candidates": [], "error": str(exc)[:80]
                 }
@@ -3360,6 +3528,7 @@ def _run_single_analysis(
                     delete_remote(client, sdk, remote, _make_logger(log))
                 except Exception:
                     pass
+        attempt += 1
 
     finally:
         # Always clean up the proxy/timelapse temp file after all retries finish.
@@ -3374,7 +3543,7 @@ def _run_single_analysis(
         candidates = result.get("candidates", [])
         vid_dur = get_video_duration(video_path)
         if vid_dur is not None and candidates:
-            _min_dur = MIN_STORY_DUR if mode == "story" else CLIP_DURATION
+            _min_dur = STORY_RANGES[mode][0] if mode in STORY_RANGES else (clip_duration or CLIP_DURATION)
             max_valid = max(0.0, vid_dur - _min_dur)
 
             def _is_valid(c):
@@ -3442,7 +3611,7 @@ def _precut_preview(video_path: Path, start_sec: float, dur: float = 16.0,
             return _PREVIEW_CACHE[cache_key]
 
     safe = re.sub(r"[^A-Za-z0-9_\-]", "_", video_path.stem[:30])
-    out = _PREVIEW_DIR / f"prev_{safe}_{int(start_sec)}.mp4"
+    out = _PREVIEW_DIR / f"prev_{safe}_{int(round(start_sec * 10))}_{int(round(dur))}.mp4"
 
     # Fast return if already completed on disk
     if out.exists() and out.stat().st_size > 500:
@@ -3472,30 +3641,39 @@ def _precut_preview(video_path: Path, start_sec: float, dur: float = 16.0,
 
     tmp_out = _PREVIEW_DIR / f"prev_{safe}_{int(start_sec)}_t{threading.current_thread().ident}_{int(time.time()*1000)}.mp4"
     try:
-        # 0. FAST PATH: stream-copy (no re-encode) — near-instant (<0.5s) on any machine.
-        #    Cuts at nearest keyframe → start may be slightly off but fine for previews.
-        #    This eliminates the 20-30s cold-start wait on new machines with no cache.
-        cmd_copy = [
+        # Always produce a browser-universal 8-bit H.264/AAC clip with dense keyframes (-g 15)
+        # so Chromium/Edge never shows black/frozen frames from mid-GOP cuts or HEVC/10-bit sources.
+        _NO_WIN   = getattr(subprocess, "CREATE_NO_WINDOW", 0)  # 0x08000000
+        _PRIORITY = 0x00000040 if bg_idle else 0x00008000       # IDLE vs ABOVE_NORMAL
+        _FLAGS    = _NO_WIN | _PRIORITY
+        cmd_cpu = [
             FFMPEG, "-y",
             "-ss", str(start_sec),
             "-i", str(video_path),
             "-t", str(dur),
-            "-c", "copy",          # zero re-encode cost
             "-sn", "-dn",
+            "-vf", "scale=min(720\\,trunc(iw/2)*2):-2,format=yuv420p",
+            "-c:v", "libx264",
+            "-preset", "ultrafast",
+            "-tune", "fastdecode",
+            "-profile:v", "high",
+            "-level:v", "4.1",
+            "-crf", "26",
+            "-threads", "4",
+            "-g", "15",
+            "-keyint_min", "15",
+            "-c:a", "aac", "-b:a", "96k",
             "-avoid_negative_ts", "make_zero",
             "-movflags", "+faststart",
             "-f", "mp4", str(tmp_out),
         ]
-        _NO_WIN   = getattr(subprocess, "CREATE_NO_WINDOW", 0)  # 0x08000000
-        _PRIORITY = 0x00000040 if bg_idle else 0x00008000       # IDLE vs ABOVE_NORMAL
-        _FLAGS    = _NO_WIN | _PRIORITY
-        r_copy = subprocess.run(
-            cmd_copy,
+        r = subprocess.run(
+            cmd_cpu,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            timeout=12,   # ↑ 6→12s: disk may be under pressure from parallel analysis uploads
+            timeout=25,
             creationflags=_FLAGS,
         )
-        if r_copy.returncode == 0 and tmp_out.exists() and tmp_out.stat().st_size > 500:
+        if r.returncode == 0 and tmp_out.exists() and tmp_out.stat().st_size > 500:
             try:
                 tmp_out.replace(out)
             except Exception:
@@ -3505,33 +3683,25 @@ def _precut_preview(video_path: Path, start_sec: float, dur: float = 16.0,
                 _preview_cache_insert(cache_key, target)
             return target
 
-        # 1. Fallback: x264 ultrafast re-encode at 640px (slower but always works)
-        #    Used when stream copy fails (e.g., container issues, codec mismatch).
-        cmd_cpu = [
+        # Fallback: stream-copy only if CPU re-encode somehow failed
+        cmd_copy = [
             FFMPEG, "-y",
             "-ss", str(start_sec),
             "-i", str(video_path),
             "-t", str(dur),
+            "-c", "copy",
             "-sn", "-dn",
-            "-vf", "scale=640:-2",
-            "-c:v", "libx264",
-            "-preset", "ultrafast",
-            "-tune", "fastdecode",
-            "-crf", "28",
-            "-threads", "4",
-            "-g", "15",
-            "-c:a", "aac", "-b:a", "96k",
             "-avoid_negative_ts", "make_zero",
             "-movflags", "+faststart",
             "-f", "mp4", str(tmp_out),
         ]
-        r = subprocess.run(
-            cmd_cpu,
+        r_copy = subprocess.run(
+            cmd_copy,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            timeout=20,   # ↑ 10→20s: allow more time when disk is busy with analysis
+            timeout=12,
             creationflags=_FLAGS,
         )
-        if r.returncode == 0 and tmp_out.exists() and tmp_out.stat().st_size > 500:
+        if r_copy.returncode == 0 and tmp_out.exists() and tmp_out.stat().st_size > 500:
             try:
                 tmp_out.replace(out)
             except Exception:
@@ -3649,6 +3819,7 @@ def _run_single_youtube_analysis(
     log: Any,
     include_cta: bool = False,
     mode: str = "short",
+    clip_duration: Optional[int] = None,
 ):
     url = url.strip()
     norm_k = url
@@ -3683,10 +3854,12 @@ def _run_single_youtube_analysis(
     log("info", f"🔍 [YouTube: {vid_title}] Analyzing with Gemini Visual AI ({mode.upper()} mode)...")
 
     n_keys = len(rotator.peek_all())
+    tracker = GeminiRetryTracker(model_name, n_keys)
     result = None
     last_exc = None
+    attempt = 0
 
-    for attempt in range(max(1, n_keys)):
+    while attempt < tracker.max_attempts:
         if stop_event.is_set():
             with STATE_LOCK:
                 app_state.video_results[norm_k] = {
@@ -3697,26 +3870,36 @@ def _run_single_youtube_analysis(
             return
 
         key = rotator.acquire()
+        used_model = tracker.active_model
         client = None
         sdk = None
         try:
             client, sdk = build_client(key)
             min_score = float(app_state.config.get("min_viral_score", 6.0))
+            custom_tp = app_state.config.get("title_prompt")
             result = analyze_video(
                 client, sdk, url, vid_title,
                 _make_logger(log),
                 stop_event,
                 vid_duration=vid_dur,
-                model_name=model_name,
+                model_name=used_model,
                 include_cta=include_cta,
                 mode=mode,
                 min_viral_score=min_score,
+                clip_duration=clip_duration,
+                custom_title_prompt=custom_tp,
             )
-            rotator.release(key)
             break
+        except InterruptedError:
+            with STATE_LOCK:
+                app_state.video_results[norm_k] = {
+                    "status": ST_ERROR, "candidates": [], "error": "Stopped by user"
+                }
+                app_state.save_session()
+            _sse_bus.push("videos_changed", {"path": norm_k, "status": ST_ERROR})
+            return
         except Exception as exc:
             err_str = str(exc)
-            rotator.release(key)
             last_exc = exc
 
             # Detect YouTube video unavailable / restricted from Google Gemini
@@ -3739,12 +3922,15 @@ def _run_single_youtube_analysis(
                 _sse_bus.push("videos_changed", {"path": norm_k, "status": ST_ERROR})
                 return
 
-            rotator.penalize(key, KeyRotator.COOLDOWN_GENERIC)
-            log("warn", f"[{vid_title}] Key [...{key[-6:]}] failed: {err_str[:80]}")
-            if attempt < n_keys - 1:
-                time.sleep(0.5)
+            info = tracker.on_error(exc)
+            rotator.penalize(key, info["cooldown"])
+            log("warn", f"[{vid_title}] Key [...{key[-6:]}] failed [{info['label']}] ({used_model}): {err_str[:80]}")
+            if info["switched_to"]:
+                log("warn", f"⚡ [{vid_title}] {info['switched_from']} đang quá tải (503) — tự động chuyển dự phòng sang {info['switched_to']}…")
+            if tracker.has_more(attempt):
+                tracker.wait(info["delay"], stop_event)
             else:
-                log("error", f"[{vid_title}] All {n_keys} API keys failed: {exc}")
+                log("error", f"[{vid_title}] All {tracker.max_attempts} attempt(s) across {max(1, n_keys)} API key(s) failed: {exc}")
                 with STATE_LOCK:
                     app_state.video_results[norm_k] = {
                         "status": ST_ERROR, "candidates": [], "error": err_str[:80]
@@ -3752,11 +3938,14 @@ def _run_single_youtube_analysis(
                     app_state.save_session()
                 _sse_bus.push("videos_changed", {"path": norm_k, "status": ST_ERROR})
                 return
+        finally:
+            rotator.release(key)
+        attempt += 1
 
     if result:
         candidates = result.get("candidates", [])
         if vid_dur and candidates:
-            _min_dur = MIN_STORY_DUR if mode == "story" else CLIP_DURATION
+            _min_dur = STORY_RANGES[mode][0] if mode in STORY_RANGES else (clip_duration or CLIP_DURATION)
             max_valid = max(0.0, float(vid_dur) - _min_dur)
             valid = [c for c in candidates if 0.0 <= ts_to_seconds(c.get("start_time", "99:00:00")) <= max_valid]
             if len(valid) < len(candidates):
@@ -3786,6 +3975,7 @@ def _run_bulk_analysis_thread(
     model_name: str,
     include_cta: bool = False,
     mode: str = "short",
+    clip_duration: Optional[int] = None,
 ):
     app_state.is_analyzing = True
     app_state.stop_event.clear()
@@ -3807,12 +3997,12 @@ def _run_bulk_analysis_thread(
                 if is_yt:
                     _run_single_youtube_analysis(
                         v_path, rotator, model_name, app_state.stop_event, _log,
-                        include_cta=include_cta, mode=mode,
+                        include_cta=include_cta, mode=mode, clip_duration=clip_duration,
                     )
                 else:
                     _run_single_analysis(
                         v_path, rotator, model_name, app_state.stop_event, _log,
-                        include_cta=include_cta, mode=mode,
+                        include_cta=include_cta, mode=mode, clip_duration=clip_duration,
                     )
             except Exception as e:
                 app_state.log(f"Analysis worker error [{v_name}]: {e}", "error")
@@ -3855,11 +4045,13 @@ def start_analysis(body: Dict[str, Any] = None):
 
     model       = app_state.config.get("model_name", MODEL_NAME)
     include_cta = bool(app_state.config.get("include_cta", False))
-    mode        = str(body.get("mode", "short"))  # "short" | "story"
-    if mode not in ("short", "story"):
+    mode        = str(body.get("mode", "short"))  # "short" | "story" | "long"
+    if mode != "short" and mode not in STORY_RANGES:
         mode = "short"
     force_all    = bool(body.get("force_all", False))
     retry_errors = bool(body.get("retry_errors", False))
+    raw_cd = body.get("clip_duration")
+    clip_dur_opt: Optional[int] = int(raw_cd) if (raw_cd is not None and str(raw_cd).strip()) else None
 
     def _is_video_done(v_item: Any) -> bool:
         r = _get_video_result(v_item)
@@ -3886,6 +4078,7 @@ def start_analysis(body: Dict[str, Any] = None):
     threading.Thread(
         target=_run_bulk_analysis_thread,
         args=(keys, targets, model, include_cta, mode),
+        kwargs={"clip_duration": clip_dur_opt},
         daemon=True
     ).start()
     return {"status": "started", "total": len(targets), "skipped": skipped_count, "mode": mode}
@@ -3904,32 +4097,25 @@ def stop_analysis():
     return {"status": "stopped"}
 
 
-@app.post("/api/export/stop")
-def stop_export():
-    """Cancel the running export immediately. The render_reup polling loop checks
-    export_cancel_event every 300 ms and kills FFmpeg as soon as it is set."""
-    app_state.export_cancel_event.set()
-    app_state.export_progress["status"] = "cancelled"
-    app_state.export_progress["current"] = "Cancelled by user"
-    app_state.log("⛔ Export cancelled by user.", "warn")
-    return {"status": "cancelled"}
+# Export stop route moved to routers/export_routes.py
 
 
 # ── AI Title Re-generation ─────────────────────────────────────────────────────
 
 # ── Default title generation prompt (user-overridable) ───────────────────────
 DEFAULT_TITLE_PROMPT = (
-    "You generate short, viral, emotionally-charged YouTube Shorts / TikTok titles "
-    "for bodycam footage.\n\n"
+    "You generate short, high-retention YouTube Shorts / TikTok / Reels titles "
+    "for US police bodycam footage.\n\n"
     "Clip context:\n"
     "- Description: {description}\n"
     "- Highlight reason: {highlight_reason}\n"
     "- Previous title: {old_title}\n\n"
     "Rules:\n"
-    "1. ALL CAPS, 3-8 words max.\n"
-    "2. No hashtags, no emoji, no quotes.\n"
-    "3. Must be emotionally gripping — shock, urgency, outrage, or triumph.\n"
-    "4. Output ONLY the title, nothing else."
+    "1. Hit straight to the concrete incident in the first 3-5 words — zero fluff.\n"
+    "2. TEASE the ending (open-loop curiosity gap) — NEVER spoil the final twist or outcome.\n"
+    "3. Target 8-12 words (STRICT MAX 14 words), 100% English, no hashtags, no emojis, no CTA.\n"
+    "4. Platform-safe wording: avoid killed, shot dead, suicide, gun, meth, cocaine, blood (use safe equivalents like hidden weapon, contraband, taken down, ended badly).\n"
+    "5. Output ONLY the single title, nothing else."
 )
 
 # ── Preset storage directory ───────────────────────────────────────────────────
@@ -3989,123 +4175,44 @@ def generate_title(req: TitleGenRequest):
     except ValueError as ve:
         raise HTTPException(status_code=400, detail=str(ve))
 
-    for _ in range(max(1, len(rotator.peek_all()))):
+    n_keys = max(1, len(rotator.peek_all()))
+    tracker = GeminiRetryTracker(model_name, n_keys)
+    attempt = 0
+    while attempt < tracker.max_attempts:
         key = rotator.acquire()
+        used_model = tracker.active_model
         try:
             client, sdk = build_client(key)
             if sdk == "new":
-                resp = client.models.generate_content(model=model_name, contents=prompt)
+                resp = client.models.generate_content(model=used_model, contents=prompt)
                 new_title = resp.text.strip().upper()
             else:
-                model_obj = client.GenerativeModel(model_name)
+                model_obj = client.GenerativeModel(used_model)
                 resp = model_obj.generate_content(prompt)
                 new_title = resp.text.strip().upper()
 
-            rotator.release(key)
             if new_title:
                 app_state.video_results[str(v_path)]["candidates"][req.candidate_index]["title"] = new_title
                 app_state.log(f"Generated title for {v_path.name}[{req.candidate_index}]: {new_title}", "ok")
                 return {"title": new_title}
+            raise ValueError("Gemini returned empty title")
         except Exception as e:
-            rotator.penalize(key, KeyRotator.COOLDOWN_GENERIC)
+            info = tracker.on_error(e)
+            rotator.penalize(key, info["cooldown"])
+            app_state.log(f"Title gen error [{key[-6:]}] [{info['label']}] ({used_model}): {e}", "warn")
+            if info["switched_to"]:
+                app_state.log(f"⚡ {info['switched_from']} quá tải (503) — tự động chuyển dự phòng sang {info['switched_to']}…", "warn")
+            if tracker.has_more(attempt):
+                tracker.wait(info["delay"], app_state.stop_event)
+        finally:
             rotator.release(key)
-            app_state.log(f"Title gen error [{key[-6:]}]: {e}", "warn")
-            continue
+        attempt += 1
 
     raise HTTPException(status_code=500, detail="All API keys failed for title generation")
 
 
-# ── Preset management endpoints ────────────────────────────────────────────────
-
-@app.get("/api/title_prompts")
-def list_title_prompts():
-    """Return names of all saved .txt preset files."""
-    files = sorted(PROMPTS_DIR.glob("*.txt"))
-    return {"presets": [f.stem for f in files]}
-
-
-class SavePromptRequest(BaseModel):
-    name: str
-    content: str
-
-
-@app.post("/api/title_prompts/save")
-def save_title_prompt(req: SavePromptRequest):
-    """Save prompt content to a named .txt preset file."""
-    safe_name = re.sub(r"[^\w\- ]", "_", req.name.strip())[:60]
-    if not safe_name:
-        raise HTTPException(status_code=400, detail="Invalid preset name")
-    path = PROMPTS_DIR / f"{safe_name}.txt"
-    path.write_text(req.content, encoding="utf-8")
-    return {"status": "saved", "name": safe_name}
-
-
-@app.delete("/api/title_prompts/{name}")
-def delete_title_prompt(name: str):
-    """Delete a named .txt preset file."""
-    path = PROMPTS_DIR / f"{name}.txt"
-    if path.exists():
-        path.unlink()
-        return {"status": "deleted"}
-    raise HTTPException(status_code=404, detail="Preset not found")
-
-
-
-
-@app.get("/api/title_prompts/{name}")
-def get_title_prompt(name: str):
-    """Return content of a named .txt preset file."""
-    path = PROMPTS_DIR / f"{name}.txt"
-    if not path.exists():
-        raise HTTPException(status_code=404, detail="Preset not found")
-    return {"name": name, "content": path.read_text(encoding="utf-8")}
-
-
-# ── Edit-Style Presets (save/load full editState as JSON) ─────────────────────
-EDIT_PRESETS_DIR = Path("edit_presets")
-EDIT_PRESETS_DIR.mkdir(exist_ok=True)
-
-# Fields excluded from a preset (clip-specific — differ per video)
-_PRESET_EXCLUDE = {"title", "overlays", "blur_boxes", "sub_words", "sub_word_timings",
-                   "track_results", "inpaint_status"}
-
-class SaveEditPresetRequest(BaseModel):
-    name: str
-    state: Dict[str, Any]
-
-
-@app.get("/api/edit_presets")
-def list_edit_presets():
-    files = sorted(EDIT_PRESETS_DIR.glob("*.json"))
-    return {"presets": [f.stem for f in files]}
-
-
-@app.post("/api/edit_presets/save")
-def save_edit_preset(req: SaveEditPresetRequest):
-    safe = re.sub(r"[^\w\- ]", "_", req.name.strip())[:60]
-    if not safe:
-        raise HTTPException(status_code=400, detail="Invalid preset name")
-    state = {k: v for k, v in req.state.items() if k not in _PRESET_EXCLUDE}
-    path = EDIT_PRESETS_DIR / f"{safe}.json"
-    path.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
-    return {"status": "saved", "name": safe}
-
-
-@app.get("/api/edit_presets/{name}")
-def get_edit_preset(name: str):
-    path = EDIT_PRESETS_DIR / f"{name}.json"
-    if not path.exists():
-        raise HTTPException(status_code=404, detail="Preset not found")
-    return {"name": name, "state": json.loads(path.read_text(encoding="utf-8"))}
-
-
-@app.delete("/api/edit_presets/{name}")
-def delete_edit_preset(name: str):
-    path = EDIT_PRESETS_DIR / f"{name}.json"
-    if path.exists():
-        path.unlink()
-        return {"status": "deleted"}
-    raise HTTPException(status_code=404, detail="Preset not found")
+# Title prompt & edit preset routes moved to routers/presets.py
+from routers.presets import EDIT_PRESETS_DIR  # re-export compatibility
 
 
 # ── Logo / Subtitle Auto-Detection endpoints ───────────────────────────────────
@@ -4650,40 +4757,40 @@ async def api_regen_title(req: RegenTitleRequest):
                 "Output ONLY the title text, nothing else."
             )
         n_keys = max(1, len(rotator))
+        tracker = GeminiRetryTracker(model_name, n_keys)
         last_exc = None
-        for attempt in range(n_keys):
+        attempt = 0
+        while attempt < tracker.max_attempts:
             if app_state.stop_event.is_set():
                 return None, "Stopped by user"
             key = rotator.acquire()
+            used_model = tracker.active_model
             try:
                 client, sdk = build_client(key)
                 if sdk == "new":
                     from google.genai import types as _gt
                     r = client.models.generate_content(
-                        model=model_name, contents=prompt,
+                        model=used_model, contents=prompt,
                         config=_gt.GenerateContentConfig(temperature=0.9, max_output_tokens=200),
                     )
                     title = (r.text or "").strip().strip('"\'')
                 else:
-                    m = client.GenerativeModel(model_name)
+                    m = client.GenerativeModel(used_model)
                     title = m.generate_content(prompt).text.strip().strip('"\'')
-                rotator.release(key)
                 if title:
                     return title, None
+                raise ValueError("Gemini returned empty title")
             except Exception as exc:
                 last_exc = exc
-                err_str = str(exc).lower()
-                is_quota = any(kw in err_str for kw in ("quota", "429", "rate limit", "resource_exhausted", "too many requests"))
-                is_tcp = "10053" in str(exc) or "10054" in str(exc)
-                if is_quota:
-                    rotator.penalize(key, KeyRotator.COOLDOWN_RATE_LIMIT)
-                elif is_tcp:
-                    rotator.penalize(key, KeyRotator.COOLDOWN_TCP)
-                else:
-                    rotator.penalize(key, KeyRotator.COOLDOWN_GENERIC)
+                info = tracker.on_error(exc)
+                rotator.penalize(key, info["cooldown"])
+                if info["switched_to"]:
+                    app_state.log(f"⚡ {info['switched_from']} quá tải (503) — tự động chuyển dự phòng sang {info['switched_to']}…", "warn")
+                if tracker.has_more(attempt):
+                    tracker.wait(info["delay"], app_state.stop_event)
+            finally:
                 rotator.release(key)
-                if attempt < n_keys - 1:
-                    time.sleep(0.5)
+            attempt += 1
         return None, str(last_exc) if last_exc else "All API keys failed"
 
     loop = asyncio.get_event_loop()
@@ -4906,7 +5013,17 @@ def _run_export_worker(req: ExportRequest):
                     target_words = words_json
 
             # Step 3: Full 9:16 portrait render
-            target_name = format_export_filename(clip_stem=clip_name, custom_title=title, suffix=".mp4")
+            try:
+                _tab1_start = max(1, int(app_state.config.get("dong_start_index") or 1))
+            except (TypeError, ValueError):
+                _tab1_start = 1
+            target_name = format_export_filename(
+                clip_stem=clip_name,
+                custom_title=title,
+                suffix=".mp4",
+                naming_cfg=app_state.config,
+                seq_index=_tab1_start + idx,
+            )
             dst = video_dir / target_name
             app_state.export_progress["current"] = f"Rendering 9:16 → {dst.name}..."
             try:
@@ -4925,6 +5042,16 @@ def _run_export_worker(req: ExportRequest):
                         {"clip_pct": round(pct, 3), "clip_name": dst.name}
                     ),
                 )
+                try:
+                    yt_history_manager.record_exported_alias(
+                        clip_name,
+                        dst.name,
+                        output_folder=str(out_dir),
+                        yt_url_hint=vid_path_str,
+                        is_dong=(app_state.config.get("naming_mode") == "dong"),
+                    )
+                except Exception:
+                    pass
                 # Cleanup raw cut after successful render
                 try: clip_path.unlink(missing_ok=True)
                 except Exception: pass
@@ -4950,470 +5077,17 @@ def _run_export_worker(req: ExportRequest):
     _sse_bus.push("export_changed", {"status": "done"})
     app_state.log(f"Export complete: {req.selected_videos.__len__()} video(s) processed.", "ok")
 
-@app.post("/api/export/start")
-def start_export(req: ExportRequest):
-    if not req.selected_videos:
-        raise HTTPException(status_code=400, detail="No videos selected for export.")
-    threading.Thread(target=_run_export_worker, args=(req,), daemon=True).start()
-    return {"status": "started", "total": len(req.selected_videos)}
-
-
-# ── Edit Queue Bulk Export ─────────────────────────────────────────────────────
-# /api/export/queue — handles pre-cut clips from Tab 2 Edit Queue.
-# Unlike /api/export/start (which re-cuts from source + needs Gemini analysis),
-# this endpoint goes straight to render_reup using each clip's own title+state.
-
-class QueueExportItem(BaseModel):
-    clip_path: str
-    title: str = ""
-    state: Dict[str, Any] = {}
-    # Optional: browser-rendered title overlay PNG (base64). When present,
-    # backend skips PIL _make_title_image entirely and passes this PNG to FFmpeg
-    # directly — guarantees 100% WYSIWYG with the live preview.
-    title_overlay_b64: Optional[str] = None
-    timed_text_overlays: Optional[List[Dict[str, Any]]] = None
-
-class QueueExportRequest(BaseModel):
-    items: List[QueueExportItem] = []
-    threads: int = 2
-    crf: int = 20
-    preset: str = "fast"
-    encoder: str = "libx264"
-    resolution: str = "1080x1920"
-    fps: Optional[int] = None
-    output_folder: Optional[str] = None
-
-def _run_queue_export_inner(req: QueueExportRequest, total_overall: int, completed_offset: int, target_dir: Optional[str] = None):
-    chosen_dir = target_dir or req.output_folder or app_state.get_current_output_folder()
-    out_dir = Path(chosen_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    video_dir = out_dir / "video"
-    video_dir.mkdir(parents=True, exist_ok=True)
-    srt_dir   = out_dir / "srt"
-    srt_dir.mkdir(parents=True, exist_ok=True)
-    json_dir  = out_dir / "json"
-    json_dir.mkdir(parents=True, exist_ok=True)
-
-    try:
-        rw, rh = [int(x) for x in req.resolution.lower().replace("x", "x").split("x")]
-    except Exception:
-        rw, rh = 1080, 1920
-
-    def _log(level: str, msg: str):
-        app_state.log(msg, level)
-
-    completed_lock = threading.Lock()
-    local_completed = 0
-    def _on_item_finish():
-        nonlocal local_completed
-        with completed_lock:
-            local_completed += 1
-            app_state.export_progress["completed"] = completed_offset + local_completed
-
-    retry_candidates: List[QueueExportItem] = []
-    retry_lock = threading.Lock()
-
-    def _export_item(item: QueueExportItem, is_retry: bool = False):
-        if app_state.export_cancel_event.is_set():
-            _on_item_finish()
-            return
-        clip_path = Path(item.clip_path)
-        if not clip_path.exists():
-            app_state.log(f"Skipping {clip_path.name}: file not found", "warn")
-            _on_item_finish()
-            return
-
-        edit_state = {**_default_edit_state(), **dict(app_state.config), **item.state}
-        render_cfg = {
-            "width":  rw, "height": rh,
-            "vcodec": req.encoder, "acodec": "aac",
-            "crf":    req.crf, "preset": req.preset, "fps": req.fps,
-        }
-
-        srt_path = None
-        if edit_state.get("subtitles"):
-            app_state.export_progress["current"] = f"Transcribing {clip_path.name}..."
-            keys = [k.strip() for k in app_state.config.get("api_keys", []) if k.strip()]
-            sub_style  = edit_state.get("sub_style", "Normal")
-            word_level = sub_style in ("Word Pop", "Highlight Line")
-            model_name = app_state.config.get("model_name", MODEL_NAME)
-            sub_engine = edit_state.get("sub_engine", "gemini_fallback")
-            if sub_engine in ("gemini", "gemini_fallback"):
-                for k in keys:
-                    try:
-                        client, sdk = build_client(k)
-                        srt_path = _gemini_transcribe(
-                            clip_path, client, sdk, _make_logger(_log),
-                            app_state.stop_event, word_level=word_level, model_name=model_name,
-                            edit_state=edit_state
-                        )
-                        if srt_path:
-                            break
-                    except Exception as te:
-                        app_state.log(f"Gemini transcribe error: {te}", "warn")
-            _use_whisper = (sub_engine == "whisper") or (sub_engine == "gemini_fallback" and srt_path is None)
-            if _use_whisper and WHISPER_AVAILABLE:
-                try:
-                    srt_path = _whisper_transcribe(clip_path, _make_logger(_log), word_level=word_level, edit_state=edit_state)
-                except Exception as we:
-                    app_state.log(f"Whisper fallback error: {we}", "warn")
-
-        if srt_path and srt_path.exists():
-            target_srt = srt_dir / srt_path.name
-            try:
-                if target_srt.exists():
-                    target_srt.unlink(missing_ok=True)
-                shutil.move(str(srt_path), str(target_srt))
-                srt_path = target_srt
-            except Exception:
-                pass
-        target_words = None
-        words_json = clip_path.with_suffix(".words.json")
-        if words_json.exists():
-            try:
-                target_words = json_dir / words_json.name
-                if target_words.exists():
-                    target_words.unlink(missing_ok=True)
-                shutil.move(str(words_json), str(target_words))
-            except Exception:
-                target_words = words_json
-
-        target_name = format_export_filename(
-            clip_stem=clip_path.stem,
-            custom_title=(item.title or edit_state.get("title") or "").strip(),
-            suffix=".mp4"
-        )
-        dst  = video_dir / target_name
-        app_state.export_progress["current"] = f"Rendering {dst.name}..."
-
-        tmp_overlay = None
-        tmp_timed_pngs: list[Path] = []
-        try:
-            import base64, tempfile, uuid
-            _uid = uuid.uuid4().hex[:12]
-            _safe_stem = re.sub(r"[^A-Za-z0-9._\-]", "_", clip_path.stem[:20])
-            if item.title_overlay_b64:
-                png_bytes = base64.b64decode(item.title_overlay_b64)
-                tmp_overlay = Path(tempfile.gettempdir()) / f"title_overlay_{_uid}_{_safe_stem}.png"
-                tmp_overlay.write_bytes(png_bytes)
-            if item.timed_text_overlays:
-                timed_entries = []
-                for idx_t, t_obj in enumerate(item.timed_text_overlays):
-                    b64_str = t_obj.get("b64")
-                    if not b64_str:
-                        continue
-                    t_png = Path(tempfile.gettempdir()) / f"timed_txt_{_uid}_{idx_t}_{_safe_stem}.png"
-                    t_png.write_bytes(base64.b64decode(b64_str))
-                    tmp_timed_pngs.append(t_png)
-                    timed_entries.append({
-                        "path": str(t_png),
-                        "start_time": float(t_obj.get("start_time", 0.0) or 0.0),
-                        "end_time": float(t_obj.get("end_time", 0.0) or 0.0),
-                    })
-                if timed_entries:
-                    edit_state = {**edit_state, "_timed_text_pngs": timed_entries}
-        except Exception as _oe:
-            app_state.log(f"Could not decode title overlay PNG, falling back to PIL: {_oe}", "warn")
-            tmp_overlay = None
-
-        try:
-            render_reup(
-                clip        = clip_path,
-                dst         = dst,
-                title       = (item.title or edit_state.get("title") or "").strip(),
-                color_grade = bool(edit_state.get("color_grade", False)),
-                srt_path    = srt_path,
-                log         = _make_logger(_log),
-                edit_state  = edit_state,
-                render_cfg  = render_cfg,
-                stop_event  = app_state.export_cancel_event,
-                title_overlay_path = tmp_overlay,
-                words_json_path = target_words,
-                progress_cb = lambda pct: app_state.export_progress.update(
-                    {"clip_pct": round(pct, 3), "clip_name": dst.name}
-                ),
-            )
-            app_state.log(f"✅ Exported: {dst.name}", "ok")
-        except InterruptedError:
-            try: dst.unlink(missing_ok=True)
-            except Exception: pass
-            app_state.log(f"Export interrupted: {dst.name} removed.", "warn")
-            _on_item_finish()
-            return
-        except Exception as e:
-            err_short = str(e)[:300]
-            # Transient or memory error detection:
-            is_mem_err = any(err_sig in str(e).lower() for err_sig in [
-                "cannot allocate memory", "-12", "4294967284", "out of memory",
-                "resource temporarily unavailable", "conversion failed", "oom"
-            ])
-            if not is_retry and not app_state.export_cancel_event.is_set() and is_mem_err:
-                app_state.log(f"⚠️ Render quá tải bộ đệm/VRAM cho {dst.name}. Đã xếp vào hàng đợi Tự động Retry...", "warn")
-                with retry_lock:
-                    retry_candidates.append(item)
-                return  # Do not record as failed yet; will retry cleanly in single-thread pass
-
-            app_state.log(f"Render failed for {dst.name}: {e}", "error")
-            app_state.export_progress.setdefault("failed_items", []).append({
-                "clip_path": str(clip_path),
-                "title":     item.title,
-                "state":     item.state,
-                "error":     err_short,
-            })
-            _on_item_finish()
-            return
-        finally:
-            if tmp_overlay and tmp_overlay.exists():
-                try: tmp_overlay.unlink(missing_ok=True)
-                except Exception: pass
-            for _tp in tmp_timed_pngs:
-                try: _tp.unlink(missing_ok=True)
-                except Exception: pass
-
-        _on_item_finish()
-
-    is_gpu = req.encoder in {"h264_nvenc", "hevc_nvenc", "h264_qsv", "hevc_qsv", "h264_amf", "hevc_amf"}
-    # On consumer GPUs (e.g. RTX 3050 with 6GB VRAM and 1 NVENC chip), running >3 jobs causes
-    # severe context thrashing (drops to 6 fps) and VRAM exhaustion (FFmpeg error -12 Cannot allocate memory).
-    # Capping GPU encoders to max 3 concurrent workers delivers 5-10x higher throughput without OOM crashes.
-    effective_workers = max(1, min(req.threads, 3 if is_gpu else req.threads))
-
-    from concurrent.futures import ThreadPoolExecutor
-    with ThreadPoolExecutor(max_workers=effective_workers) as pool:
-        list(pool.map(_export_item, req.items))
-
-    # ── Auto-Retry Pass (Sequential / Single Worker to guarantee zero VRAM contention) ──
-    if retry_candidates and not app_state.export_cancel_event.is_set():
-        app_state.log(f"🔄 Đang tự động thử lại (Auto-Retry) {len(retry_candidates)} video ở chế độ giải phóng VRAM...", "info")
-        time.sleep(1.2)  # Allow Windows/NVIDIA driver to reclaim released VRAM
-        for retrying_item in retry_candidates:
-            if app_state.export_cancel_event.is_set():
-                _on_item_finish()
-                continue
-            _export_item(retrying_item, is_retry=True)
-
-    try:
-        yt_history_manager._sync_csv_unlocked(str(out_dir))
-    except Exception:
-        pass
-
-
-def _clean_orphaned_temp_uploads() -> tuple[int, float]:
-    """Scan temp_uploads and delete orphaned files not in active queue, batches, or session.
-    Returns (deleted_count, freed_mb).
-    """
-    tu_dir = Path("temp_uploads")
-    if not tu_dir.exists():
-        return 0, 0.0
-
-    active_names = set()
-    with STATE_LOCK:
-        for item in app_state.edit_queue:
-            p = item.get("path") or item.get("clip_path")
-            if p:
-                active_names.add(Path(p).name)
-        for b_data in app_state.batches.values():
-            for item in b_data.get("items", []):
-                p = item.get("path") or item.get("clip_path")
-                if p:
-                    active_names.add(Path(p).name)
-        for vf in app_state.video_files:
-            active_names.add(vf.name)
-
-    freed_bytes = 0
-    deleted_count = 0
-    for f in tu_dir.iterdir():
-        if f.is_file() and f.name not in active_names:
-            sz = f.stat().st_size
-            try:
-                f.unlink()
-                freed_bytes += sz
-                deleted_count += 1
-            except Exception:
-                pass
-    freed_mb = freed_bytes / (1024 * 1024)
-    return deleted_count, freed_mb
-
-
-def _auto_clean_temp_cache_if_enabled():
-    """Auto-clean orphaned temp clips from temp_uploads if enabled in config."""
-    if not app_state.config.get("auto_clean_temp", True):
-        return
-    try:
-        deleted_count, freed_mb = _clean_orphaned_temp_uploads()
-        if deleted_count > 0:
-            app_state.log(f"🧹 Đã tự động dọn {deleted_count} file tạm ({freed_mb:.1f} MB) trong temp_uploads/", "ok")
-    except Exception as ex:
-        app_state.log(f"⚠️ Auto-clean temp cache note: {ex}", "warn")
-
-
-def _run_queue_export(req: QueueExportRequest):
-    app_state.export_cancel_event.clear()
-    app_state.export_progress = {
-        "status": "exporting", "completed": 0, "total": len(req.items),
-        "current": "", "clip_pct": 0.0, "clip_name": "", "failed_items": []
-    }
-    try:
-        _run_queue_export_inner(req, total_overall=len(req.items), completed_offset=0)
-        if not app_state.export_cancel_event.is_set():
-            app_state.export_progress["status"] = "done"
-            _sse_bus.push("export_changed", {"status": "done"})
-            app_state.log(f"✅ Bulk Export Complete: {len(req.items)} video(s) processed.", "ok")
-            _auto_clean_temp_cache_if_enabled()
-        else:
-            app_state.export_progress["status"] = "cancelled"
-            _sse_bus.push("export_changed", {"status": "cancelled"})
-    except Exception as ge:
-        app_state.export_progress["status"] = "error"
-        _sse_bus.push("export_changed", {"status": "error"})
-        app_state.log(f"Export error: {ge}", "error")
-
-
-def _run_all_batches_export(req: QueueExportRequest):
-    app_state.export_cancel_event.clear()
-    with STATE_LOCK:
-        batch_tasks = []
-        total_items_count = 0
-        for b_id, b_data in app_state.batches.items():
-            items = b_data.get("items", [])
-            if items:
-                b_folder = b_data.get("output_folder") or app_state.get_current_output_folder(b_id)
-                batch_tasks.append({
-                    "batch_id": b_id,
-                    "name": b_data.get("name", "Cụm"),
-                    "output_folder": b_folder,
-                    "items": list(items)
-                })
-                total_items_count += len(items)
-
-    if not batch_tasks:
-        app_state.export_progress = {"status": "idle", "completed": 0, "total": 0, "current": ""}
-        app_state.log("⚠️ Không có clip nào trong tất cả các cụm để xuất.", "warn")
-        return
-
-    app_state.export_progress = {
-        "status": "exporting", "completed": 0, "total": total_items_count,
-        "current": f"Bắt đầu xuất {len(batch_tasks)} cụm ({total_items_count} clips)...",
-        "clip_pct": 0.0, "clip_name": "", "failed_items": []
-    }
-
-    try:
-        completed_acc = 0
-        for b_idx, b_task in enumerate(batch_tasks):
-            if app_state.export_cancel_event.is_set():
-                break
-            b_name = b_task["name"]
-            b_folder = b_task["output_folder"]
-            b_items = b_task["items"]
-
-            app_state.log(f"🚀 [{b_idx+1}/{len(batch_tasks)}] Đang xuất cụm: '{b_name}' ({len(b_items)} video) → {b_folder}", "info")
-
-            sub_req = QueueExportRequest(
-                items=[
-                    QueueExportItem(
-                        clip_path=it.get("clip_path") or it.get("path", ""),
-                        title=it.get("title") or it.get("state", {}).get("title", ""),
-                        state=it.get("state", {}),
-                        title_overlay_b64=it.get("title_overlay_b64"),
-                        timed_text_overlays=it.get("timed_text_overlays"),
-                    )
-                    for it in b_items
-                ],
-                threads=req.threads,
-                crf=req.crf,
-                preset=req.preset,
-                encoder=req.encoder,
-                resolution=req.resolution,
-                fps=req.fps,
-                output_folder=b_folder,
-            )
-
-            _run_queue_export_inner(sub_req, total_overall=total_items_count, completed_offset=completed_acc, target_dir=b_folder)
-            completed_acc += len(b_items)
-
-        if not app_state.export_cancel_event.is_set():
-            app_state.export_progress["status"] = "done"
-            _sse_bus.push("export_changed", {"status": "done"})
-            app_state.log(f"✅ Hoàn thành xuất tất cả {len(batch_tasks)} cụm ({total_items_count} video)!", "ok")
-            _auto_clean_temp_cache_if_enabled()
-        else:
-            app_state.export_progress["status"] = "cancelled"
-            _sse_bus.push("export_changed", {"status": "cancelled"})
-            app_state.log("Đã hủy quá trình xuất tất cả cụm.", "warn")
-
-    except Exception as ge:
-        app_state.export_progress["status"] = "error"
-        _sse_bus.push("export_changed", {"status": "error"})
-        app_state.log(f"Export all batches error: {ge}", "error")
-
-
-@app.post("/api/system/clean_temp_cache")
-def api_clean_temp_cache():
-    """Manually clean orphaned temp uploads."""
-    deleted_count, freed_mb = _clean_orphaned_temp_uploads()
-    app_state.log(f"🧹 Đã dọn dẹp {deleted_count} file tạm ({freed_mb:.1f} MB) trong temp_uploads/", "ok")
-    return {"status": "ok", "deleted_count": deleted_count, "freed_mb": round(freed_mb, 2)}
-
-
-@app.post("/api/export/queue")
-def start_queue_export(req: QueueExportRequest):
-    """Export Edit Queue clips (pre-cut). Does NOT require Gemini analysis results."""
-    if not req.items:
-        raise HTTPException(status_code=400, detail="No items in export queue.")
-    if app_state.export_progress.get("status") == "exporting":
-        raise HTTPException(status_code=409, detail="Export already in progress.")
-    threading.Thread(target=_run_queue_export, args=(req,), daemon=True).start()
-    return {"status": "started", "total": len(req.items)}
-
-
-@app.post("/api/export/all_batches")
-def start_all_batches_export(req: QueueExportRequest):
-    """Export clips across all batches sequentially to each batch's output folder."""
-    if app_state.export_progress.get("status") == "exporting":
-        raise HTTPException(status_code=409, detail="Export already in progress.")
-    threading.Thread(target=_run_all_batches_export, args=(req,), daemon=True).start()
-    return {"status": "started"}
-
-
-@app.get("/api/export/status")
-def get_export_status():
-    return app_state.export_progress
-
-
-@app.post("/api/export/retry_failed")
-def retry_failed_exports(req: QueueExportRequest):
-    """Re-export only the items that failed in the last export run.
-
-    The frontend passes the same encoder/crf/preset settings; the failed items
-    are sourced from export_progress['failed_items'] so the caller just needs
-    to supply render settings, not the full item list again.
-    """
-    failed = app_state.export_progress.get("failed_items", [])
-    if not failed:
-        raise HTTPException(status_code=400, detail="No failed exports to retry.")
-    if app_state.export_progress.get("status") == "exporting":
-        raise HTTPException(status_code=409, detail="Export already in progress.")
-
-    # Rebuild QueueExportItem list from the stored failure records
-    retry_items = [
-        QueueExportItem(
-            clip_path=f["clip_path"],
-            title=f.get("title", ""),
-            state=f.get("state", {}),
-        )
-        for f in failed
-    ]
-    retry_req = QueueExportRequest(
-        items=retry_items,
-        threads=req.threads,
-        crf=req.crf,
-        preset=req.preset,
-        encoder=req.encoder,
-        resolution=req.resolution,
-        fps=req.fps,
-    )
-    threading.Thread(target=_run_queue_export, args=(retry_req,), daemon=True).start()
-    return {"status": "started", "retrying": len(retry_items)}
+# Export endpoints & queue render helpers moved to routers/export_routes.py
+from routers.export_routes import (
+    QueueExportItem,
+    QueueExportRequest,
+    ResetExportedRequest,
+    _clean_orphaned_temp_uploads,
+    _auto_clean_temp_cache_if_enabled,
+    _run_queue_export_inner,
+    _run_queue_export,
+    _run_all_batches_export,
+)
 
 
 # ── Transcription Endpoint ─────────────────────────────────────────────────────
@@ -5574,489 +5248,23 @@ async def websocket_endpoint(websocket: WebSocket):
         ws_manager.disconnect(websocket)
 
 
-# ── YouTube Direct Visual Analysis & Segment Downloader ────────────────────────
+# YouTube & Auto-Update routes moved to routers/youtube.py and routers/updates.py
 
-class YouTubeInfoRequest(BaseModel):
-    url: str
+from routers import (
+    presets as _presets_router,
+    batches as _batches_router,
+    overlays as _overlays_router,
+    youtube as _youtube_router,
+    updates as _updates_router,
+    export_routes as _export_router,
+)
 
-class YouTubeAnalyzeRequest(BaseModel):
-    url: str
-    mode: str = "short"  # "short" | "story"
-    prefix: Optional[str] = None
-
-class YouTubeDownloadRequest(BaseModel):
-    url: str
-    start_time: str
-    end_time: str
-    title: str = ""
-    suggested_titles: List[str] = []
-    target: str = "edit"
-    prefix: Optional[str] = None
-    clip_index: Optional[int] = None
-
-class YouTubeCookieUploadRequest(BaseModel):
-    content: str
-    filename: Optional[str] = "cookies.txt"
-
-@app.get("/api/youtube/cookies_status")
-def get_yt_cookies_status_endpoint():
-    c_path = get_yt_cookie_file()
-    if c_path:
-        p = Path(c_path)
-        return {
-            "has_cookies": True,
-            "filename": p.name,
-            "size": p.stat().st_size,
-            "path": str(p),
-        }
-    return {"has_cookies": False, "filename": "", "size": 0}
-
-@app.post("/api/youtube/upload_cookies")
-def upload_yt_cookies_endpoint(req: YouTubeCookieUploadRequest):
-    content = req.content.strip()
-    if not content or len(content) < 10:
-        raise HTTPException(status_code=400, detail="Nội dung cookie trống hoặc không hợp lệ")
-
-    target_p = Path(__file__).parent / "cookies.txt"
-    try:
-        target_p.write_text(content, encoding="utf-8")
-        Path("cookies.txt").write_text(content, encoding="utf-8")
-        app_state.log(f"🍪 Đã nạp thành công cookies.txt ({len(content)} bytes)", "ok")
-        return {
-            "status": "ok",
-            "filename": target_p.name,
-            "size": len(content),
-            "message": "Nạp cookies thành công!"
-        }
-    except Exception as e:
-        app_state.log(f"Lỗi ghi file cookies.txt: {e}", "error")
-        raise HTTPException(status_code=500, detail=f"Không thể lưu file cookies: {e}")
-
-@app.delete("/api/youtube/cookies")
-def delete_yt_cookies_endpoint():
-    deleted = []
-    for cand in (
-        Path("cookies.txt"),
-        Path("youtube_cookies.txt"),
-        Path(__file__).parent / "cookies.txt",
-        Path(__file__).parent / "youtube_cookies.txt",
-    ):
-        if cand.exists():
-            try:
-                cand.unlink()
-                deleted.append(cand.name)
-            except Exception:
-                pass
-    app_state.log("🍪 Đã xóa file cookies YouTube", "info")
-    return {"status": "ok", "deleted": deleted}
-
-class YouTubeCheckUrlRequest(BaseModel):
-    url: str
-    prefix: Optional[str] = None
-
-class YouTubeLookupRequest(BaseModel):
-    query: str
-
-@app.post("/api/youtube/check_url")
-def check_youtube_url_endpoint(req: YouTubeCheckUrlRequest):
-    prefix = req.prefix or app_state.config.get("youtube_code_prefix", "COP")
-    return yt_history_manager.check_url(req.url, prefix=prefix)
-
-@app.get("/api/youtube/history")
-def get_youtube_history_endpoint(limit: int = 100):
-    return {"history": yt_history_manager.get_all(limit=limit)}
-
-@app.post("/api/youtube/lookup")
-def lookup_youtube_endpoint(req: YouTubeLookupRequest):
-    return yt_history_manager.lookup_with_meta(req.query)
-
-class YouTubeBatchAddRequest(BaseModel):
-    urls: Optional[List[str]] = None
-    text: Optional[str] = None
-    analyze_now: Optional[bool] = False
-    mode: Optional[str] = "short"
-    prefix: Optional[str] = None
-
-@app.post("/api/youtube/batch_add")
-def batch_add_youtube(req: YouTubeBatchAddRequest):
-    raw_candidates = []
-    if req.urls:
-        raw_candidates.extend(req.urls)
-    if req.text:
-        for line in re.split(r"[\r\n,;]+", req.text):
-            line = line.strip()
-            if line:
-                raw_candidates.append(line)
-
-    valid_urls = []
-    yt_regex = re.compile(r"https?://(?:www\.)?(?:youtube\.com/(?:watch\?v=|shorts/)|youtu\.be/)[a-zA-Z0-9_\-]+[^\s]*", re.I)
-
-    for item in raw_candidates:
-        item = item.strip()
-        matches = yt_regex.findall(item)
-        if matches:
-            for m in matches:
-                u = m.strip().rstrip(".,;")
-                if u and u not in valid_urls:
-                    valid_urls.append(u)
-        elif item.startswith(("http://", "https://")) and ("youtube.com" in item or "youtu.be" in item):
-            if item not in valid_urls:
-                valid_urls.append(item)
-
-    if not valid_urls:
-        raise HTTPException(status_code=400, detail="Không tìm thấy link YouTube hợp lệ nào.")
-
-    added = []
-    existing = {str(p.resolve()) if hasattr(p, "resolve") else str(p) for p in app_state.video_files}
-
-    prefix = (req.prefix or app_state.config.get("youtube_code_prefix", "COP")).strip().upper()
-    if req.prefix and req.prefix.strip():
-        app_state.config["youtube_code_prefix"] = prefix
-    out_f = app_state.get_current_output_folder()
-
-    for url in valid_urls:
-        yt_history_manager.register_or_get(url, prefix=prefix, output_folder=out_f)
-        if url not in existing:
-            app_state.video_files.append(url)
-            added.append(url)
-            existing.add(url)
-            if url not in app_state.video_results:
-                app_state.video_results[url] = {
-                    "status": ST_QUEUED,
-                    "candidates": [],
-                    "error": "",
-                }
-
-    app_state.save_config()
-    app_state.save_session()
-    _sse_bus.push("videos_changed", {"action": "batch_add", "count": len(added)})
-
-    # Fetch metadata in background for added URLs so thumbnails & titles show up
-    def _fetch_meta_bg(urls_to_fetch):
-        cookie_browser = app_state.config.get("youtube_cookie_browser", None)
-        for u in urls_to_fetch:
-            try:
-                info = get_youtube_info(u, cookies_browser=cookie_browser)
-                if info:
-                    if not hasattr(app_state, "yt_metadata"):
-                        app_state.yt_metadata = {}
-                    app_state.yt_metadata[u] = info
-                    app_state.save_session()
-                    yt_history_manager.register_or_get(
-                        u,
-                        title=info.get("title", ""),
-                        duration=float(info.get("duration", 0) or 0),
-                        prefix=prefix,
-                        output_folder=out_f,
-                    )
-                    _sse_bus.push("videos_changed", {"action": "metadata_updated", "url": u})
-            except Exception:
-                pass
-
-    if added:
-        threading.Thread(target=_fetch_meta_bg, args=(added,), daemon=True).start()
-
-    app_state.log(f"🔴 Đã thêm {len(added)} video YouTube vào hàng đợi (Tổng: {len(app_state.video_files)})", "ok")
-
-    if req.analyze_now and app_state.video_files:
-        keys = [k.strip() for k in app_state.config.get("api_keys", []) if k.strip()]
-        if not keys:
-            app_state.log("⚠️ Không thể tự động phân tích: Chưa cài đặt Gemini API key.", "warn")
-        elif not app_state.is_analyzing:
-            model = app_state.config.get("model_name", MODEL_NAME)
-            include_cta = bool(app_state.config.get("include_cta", False))
-            mode = req.mode if req.mode in ("short", "story") else "short"
-            threading.Thread(
-                target=_run_bulk_analysis_thread,
-                args=(keys, list(app_state.video_files), model, include_cta, mode),
-                daemon=True,
-            ).start()
-
-    return {
-        "status": "ok",
-        "added_count": len(added),
-        "total": len(app_state.video_files),
-        "urls": added,
-    }
-
-@app.post("/api/youtube/info")
-def get_yt_info_endpoint(req: YouTubeInfoRequest):
-    url = req.url.strip()
-    if not url:
-        raise HTTPException(status_code=400, detail="URL cannot be empty")
-    try:
-        cookie_browser = app_state.config.get("youtube_cookie_browser", None)
-        info = get_youtube_info(url, cookies_browser=cookie_browser)
-        return {"status": "ok", "info": info}
-    except Exception as e:
-        app_state.log(f"Error fetching YouTube info: {e}", "warn")
-        raise HTTPException(status_code=400, detail=str(e))
-
-@app.post("/api/youtube/analyze")
-def analyze_yt_endpoint(req: YouTubeAnalyzeRequest):
-    url = req.url.strip()
-    if not url:
-        raise HTTPException(status_code=400, detail="URL cannot be empty")
-    keys = [k.strip() for k in app_state.config.get("api_keys", []) if k.strip()]
-    if not keys:
-        raise HTTPException(status_code=400, detail="No Gemini API keys configured.")
-
-    cookie_browser = app_state.config.get("youtube_cookie_browser", None)
-    info = None
-    try:
-        info = get_youtube_info(url, cookies_browser=cookie_browser)
-        if info:
-            if not hasattr(app_state, "yt_metadata"):
-                app_state.yt_metadata = {}
-            app_state.yt_metadata[url] = info
-            app_state.save_session()
-    except Exception as e:
-        app_state.log(f"Warning fetching YT metadata: {e}", "warn")
-
-    vid_title = info.get("title", "YouTube Video") if info else "YouTube Video"
-    vid_dur = float(info.get("duration", 0.0) or 0.0) if info else None
-
-    model_name = app_state.config.get("model_name", MODEL_NAME)
-    include_cta = bool(app_state.config.get("include_cta", False))
-
-    rotator = app_state.get_rotator()
-    last_err = None
-    app_state.log(f"🔍 Analyzing YouTube video with Gemini Visual AI: {vid_title}...", "info")
-
-    for _ in range(max(1, len(rotator.peek_all()))):
-        key = rotator.acquire()
-        try:
-            client, sdk = build_client(key)
-            min_score = float(app_state.config.get("min_viral_score", 6.0))
-            result = analyze_video(
-                client, sdk, url, vid_title,
-                _make_logger(lambda lvl, msg: app_state.log(msg, lvl)),
-                app_state.stop_event,
-                vid_duration=vid_dur,
-                model_name=model_name,
-                include_cta=include_cta,
-                mode=req.mode,
-                min_viral_score=min_score,
-            )
-            rotator.release(key)
-            candidates = result.get("candidates", [])
-            if vid_dur and candidates:
-                _min_dur = MIN_STORY_DUR if req.mode == "story" else CLIP_DURATION
-                max_valid = max(0.0, float(vid_dur) - _min_dur)
-                valid = [c for c in candidates if 0.0 <= ts_to_seconds(c.get("start_time", "99:00:00")) <= max_valid]
-                if len(valid) < len(candidates):
-                    rescued = _reinterpret_mmss([c for c in candidates if c not in valid], vid_dur)
-                    valid = valid + rescued
-                candidates = valid if valid else candidates
-
-            app_state.log(f"✅ Gemini analysis complete for: {vid_title} ({len(candidates)} highlights found)", "ok")
-            prefix = (req.prefix or app_state.config.get("youtube_code_prefix", "COP")).strip().upper()
-            if req.prefix and req.prefix.strip():
-                app_state.config["youtube_code_prefix"] = prefix
-                app_state.save_config()
-            out_f = app_state.get_current_output_folder()
-            yt_rec = yt_history_manager.register_or_get(
-                url,
-                title=vid_title,
-                duration=vid_dur,
-                prefix=prefix,
-                output_folder=out_f,
-            )
-            return {
-                "status": "ok",
-                "info": info or {"title": vid_title, "duration": vid_dur, "url": url},
-                "candidates": candidates,
-                "asset_code": yt_rec.get("asset_code", ""),
-            }
-        except Exception as e:
-            err_str = str(e)
-            rotator.release(key)
-            last_err = e
-            if "403" in err_str and any(w in err_str.lower() for w in ["caller does not have permission", "permission_denied", "video unavailable"]):
-                raise HTTPException(status_code=400, detail="Video YouTube này không khả dụng (người tải lên đã xóa, đặt Riêng tư hoặc bị hạn chế bản quyền/độ tuổi). Gemini không thể truy cập nội dung.")
-            rotator.penalize(key, KeyRotator.COOLDOWN_GENERIC)
-            app_state.log(f"Gemini YT analysis error with key [...{key[-6:]}]: {e}", "warn")
-            continue
-
-    raise HTTPException(status_code=500, detail=f"Analysis failed: {last_err}")
-
-@app.post("/api/youtube/download_to_studio")
-def download_yt_segment_endpoint(req: YouTubeDownloadRequest):
-    url = req.url.strip()
-    if not url:
-        raise HTTPException(status_code=400, detail="URL cannot be empty")
-
-    tmp_dir = Path("temp_uploads")
-    tmp_dir.mkdir(exist_ok=True)
-
-    cookie_browser = app_state.config.get("youtube_cookie_browser", None)
-    app_state.log(f"⚡ Downloading YouTube highlight [{req.start_time} - {req.end_time}]...", "info")
-
-    vid_dur = float(getattr(app_state, "yt_metadata", {}).get(url, {}).get("duration", 0.0) or 0.0)
-    if vid_dur <= 0:
-        try:
-            info = get_youtube_info(url, cookies_browser=cookie_browser)
-            if info:
-                if not hasattr(app_state, "yt_metadata"):
-                    app_state.yt_metadata = {}
-                app_state.yt_metadata[url] = info
-                vid_dur = float(info.get("duration", 0.0) or 0.0)
-        except Exception:
-            pass
-
-    prefix = (req.prefix or app_state.config.get("youtube_code_prefix", "COP")).strip().upper()
-    if req.prefix and req.prefix.strip():
-        app_state.config["youtube_code_prefix"] = prefix
-        app_state.save_config()
-    out_f = app_state.get_current_output_folder()
-    yt_rec = yt_history_manager.register_or_get(
-        url,
-        title=req.title or "",
-        duration=vid_dur,
-        prefix=prefix,
-        output_folder=out_f,
-    )
-    asset_code = yt_rec.get("asset_code", "")
-    base_code = asset_code.replace("_", "") if asset_code else ""
-    clip_num = int(req.clip_index) if req.clip_index is not None and req.clip_index > 0 else (yt_rec.get("clips_count", 0) + 1)
-    clean_title = sanitize(req.title) if req.title else "yt_clip"
-    filename = format_clip_filename(base_code, clip_num, clean_title)
-    output_path = tmp_dir / filename
-    full_clip_code = f"{base_code}{clip_num:02d}" if base_code else ""
-
-    try:
-        final_path = download_youtube_section(
-            url=url,
-            start_time=req.start_time,
-            end_time=req.end_time,
-            output_path=str(output_path),
-            cookies_browser=cookie_browser,
-            log=lambda msg: app_state.log(msg, "info"),
-            vid_duration=vid_dur,
-        )
-    except Exception as e:
-        app_state.log(f"Download section error: {e}", "error")
-        raise HTTPException(status_code=500, detail=str(e))
-
-    dst_p = Path(final_path)
-    if not dst_p.exists() or dst_p.stat().st_size < 50 * 1024:
-        if dst_p.exists():
-            try:
-                dst_p.unlink()
-            except Exception:
-                pass
-        raise HTTPException(status_code=500, detail="Clip tải về từ YouTube bị lỗi hoặc rỗng dữ liệu. Vui lòng thử lại!")
-
-    if asset_code:
-        yt_history_manager.increment_clips(asset_code, clip_name=dst_p.name, output_folder=out_f)
-
-    main_title = req.title or ""
-
-    entry = {
-        "clip_path": str(dst_p),
-        "path": str(dst_p),
-        "name": dst_p.name,
-        "source_path": url,
-        "asset_code": full_clip_code or asset_code,
-        "title": main_title,
-        "suggested_titles": req.suggested_titles or ([main_title] if main_title else []),
-        "description": "",
-        "highlight_reason": "",
-        "state": _default_edit_state(),
-    }
-
-    with STATE_LOCK:
-        batch_id = app_state.active_batch_id
-        if batch_id and batch_id in app_state.batches:
-            entry["batch_id"] = batch_id
-
-        app_state.edit_queue = [e for e in app_state.edit_queue if (e.get("clip_path") or e.get("path")) != str(dst_p)]
-        app_state.edit_queue.append(entry)
-        app_state.save_session()
-
-    _sse_bus.push("queue_changed", {"action": "add", "name": dst_p.name})
-    app_state.log(f"✅ Đã tải và thêm vào Studio: {dst_p.name} [{req.start_time} - {req.end_time}]", "ok")
-
-    return {"status": "ok", "entry": entry}
-
-
-# ── Auto-Update API Endpoints ────────────────────────────────────────────────
-@app.get("/api/update/status")
-async def get_update_status():
-    """Kiểm tra nhanh xem có bản cập nhật mới hay không từ Web UI (chống cache CDN)."""
-    try:
-        from updater import get_local_version, get_repo_urls, parse_version, CHECK_TIMEOUT
-        import urllib.request
-        local_ver = get_local_version()
-        server_url, _ = get_repo_urls()
-        if not server_url or "YOUR_USERNAME" in server_url:
-            return {"configured": False, "local_version": local_ver, "has_update": False}
-
-        sep = "&" if "?" in server_url else "?"
-        bust_url = f"{server_url}{sep}_t={int(time.time())}"
-        req = urllib.request.Request(
-            bust_url,
-            headers={"User-Agent": "OpenCutStudio/2.13", "Cache-Control": "no-cache, no-store, must-revalidate"}
-        )
-        with urllib.request.urlopen(req, timeout=CHECK_TIMEOUT) as resp:
-            remote_data = json.loads(resp.read().decode("utf-8"))
-
-        remote_ver = remote_data.get("version", local_ver)
-        min_req_ver = remote_data.get("min_required_version", remote_ver)
-        has_update = parse_version(remote_ver) > parse_version(local_ver)
-        force_update = bool(remote_data.get("force_update", True)) or (parse_version(local_ver) < parse_version(min_req_ver))
-        return {
-            "configured": True,
-            "local_version": local_ver,
-            "remote_version": remote_ver,
-            "min_required_version": min_req_ver,
-            "has_update": has_update,
-            "force_update": force_update,
-            "changelog": remote_data.get("changelog", ""),
-            "release_date": remote_data.get("release_date", ""),
-        }
-    except Exception as e:
-        local_ver = "2.13.1"
-        try:
-            from updater import get_local_version
-            local_ver = get_local_version()
-        except Exception:
-            pass
-        return {"configured": True, "local_version": local_ver, "has_update": False, "error": str(e)}
-
-@app.post("/api/update/apply")
-async def trigger_update_apply():
-    """Kích hoạt tải và cập nhật bản mới từ Web UI (hỗ trợ cả Launcher .exe và môi trường Source)."""
-    try:
-        # 1. Nếu đang chạy thông qua bộ cài Launcher (%LOCALAPPDATA%\OpenCutStudio), gọi trực tiếp Launcher để tự tải bản mới & xóa sạch bản cũ
-        local_app_data = os.environ.get("LOCALAPPDATA", os.path.expanduser("~"))
-        install_dir = os.path.join(local_app_data, "OpenCutStudio")
-        launcher_record = os.path.join(install_dir, "launcher_path.txt")
-        if os.path.exists(launcher_record):
-            try:
-                with open(launcher_record, "r", encoding="utf-8") as f:
-                    launcher_exe = f.read().strip()
-                if launcher_exe and os.path.exists(launcher_exe) and os.path.abspath(launcher_exe).lower() != os.path.abspath(sys.executable).lower():
-                    subprocess.Popen([launcher_exe], cwd=os.path.dirname(launcher_exe))
-                    return {"status": "ok", "mode": "launcher", "output": "Đã kích hoạt trình nâng cấp tự động Launcher!"}
-            except Exception as le:
-                print(f"[Update] Launcher trigger warning: {le}")
-
-        # 2. Nếu chạy từ môi trường source / .venv
-        if not getattr(sys, "frozen", False):
-            py_exe = sys.executable
-            venv_py = os.path.join(os.getcwd(), ".venv", "Scripts", "python.exe")
-            if os.path.exists(venv_py):
-                py_exe = venv_py
-            res = subprocess.run([py_exe, "updater.py"], capture_output=True, text=True, timeout=60)
-            return {"status": "ok", "mode": "source", "output": res.stdout}
-
-        # 3. Dự phòng cho bản frozen .exe: gọi trực tiếp check_and_apply_update
-        from updater import check_and_apply_update
-        await asyncio.to_thread(check_and_apply_update)
-        return {"status": "ok", "mode": "direct", "output": "Đã cập nhật thành công!"}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+app.include_router(_overlays_router.router)
+app.include_router(_batches_router.router)
+app.include_router(_presets_router.router)
+app.include_router(_export_router.router)
+app.include_router(_youtube_router.router)
+app.include_router(_updates_router.router)
 
 
 # ── Static Files (Vite Production Build) ─────────────────────────────────────

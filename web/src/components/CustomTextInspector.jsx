@@ -32,7 +32,11 @@ export default function CustomTextInspector({
   Slider,
   Toggle,
   ColorPicker,
+  frameW = 1080,
+  frameH = 1920,
 }) {
+  // New layers start ~2/3 down whatever frame the clip uses (1300 on the 1920-tall 9:16 canvas).
+  const defaultY = Math.round(frameH * 0.677);
   const createId = () => `ctxt_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
 
   const handleAddTextBox = () => {
@@ -57,7 +61,7 @@ export default function CustomTextInspector({
       letter_spacing: 0,
       line_height: 1.2,
       x: -55,
-      y: 1300,
+      y: defaultY,
       wrap_pct: 0.76,
       rotation: 0,
       start_time: 0,
@@ -92,7 +96,7 @@ export default function CustomTextInspector({
       letter_spacing: 0,
       line_height: 1.1,
       x: 430,
-      y: 1300,
+      y: defaultY,
       wrap_pct: 0.22,
       rotation: 0,
       start_time: 0,
@@ -127,7 +131,7 @@ export default function CustomTextInspector({
       letter_spacing: 0,
       line_height: 1.2,
       x: -60,
-      y: 1300,
+      y: defaultY,
       wrap_pct: 0.76,
       rotation: 0,
       start_time: 0,
@@ -155,7 +159,7 @@ export default function CustomTextInspector({
       letter_spacing: 0,
       line_height: 1.1,
       x: 430,
-      y: 1300,
+      y: defaultY,
       wrap_pct: 0.22,
       rotation: 0,
       start_time: 0,
@@ -191,7 +195,7 @@ export default function CustomTextInspector({
     const copy = {
       ...src,
       id: createId(),
-      y: Math.min(1860, (src.y ?? 1290) + 70),
+      y: Math.min(frameH - 60, (src.y ?? defaultY) + 70),
     };
     const next = [...customTexts, copy];
     onUpdateCustomTexts(next, true);
@@ -205,22 +209,22 @@ export default function CustomTextInspector({
       : null;
 
   return (
-    <div className="space-y-2">
+    <div className="space-y-2.5">
       {/* 1. Quick Add Action Buttons */}
-      <div className="grid grid-cols-2 gap-1.5">
+      <div className="grid grid-cols-2 gap-2">
         <button
           type="button"
           onClick={handleAddTextBox}
-          className="py-1.5 px-2 bg-gradient-to-r from-amber-600 to-orange-600 hover:from-amber-500 hover:to-orange-500 text-white rounded-lg text-[8.5px] font-bold flex items-center justify-center gap-1 shadow transition cursor-pointer"
+          className="py-2 px-2.5 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors active:scale-[0.98] cursor-pointer"
         >
-          <Plus className="w-3 h-3" /> Thêm Chữ tự do
+          <Plus className="w-3.5 h-3.5" /> Thêm Chữ tự do
         </button>
         <button
           type="button"
           onClick={() => handleAddEmoji('👉')}
-          className="py-1.5 px-2 bg-gray-800 hover:bg-gray-700 border border-amber-500/40 text-amber-200 rounded-lg text-[8.5px] font-bold flex items-center justify-center gap-1 shadow transition cursor-pointer"
+          className="py-2 px-2.5 bg-[#181c29] hover:bg-[#22283a] border border-[#343d56] text-amber-200 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors active:scale-[0.98] cursor-pointer"
         >
-          <span>👉</span> Thêm Icon / Emoji
+          <span>👉</span> Thêm Icon
         </button>
       </div>
 
@@ -228,23 +232,23 @@ export default function CustomTextInspector({
       <button
         type="button"
         onClick={handleAddFbCommentCtaPreset}
-        className="w-full py-1.5 px-2 bg-indigo-950/80 hover:bg-indigo-900/90 border border-indigo-500/50 rounded-lg text-[8.5px] font-bold text-indigo-200 flex items-center justify-center gap-1.5 shadow transition cursor-pointer"
+        className="w-full py-2 px-3 bg-[#181c29] hover:bg-[#20263a] border border-indigo-500/40 rounded-lg text-xs font-semibold text-indigo-200 flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
         title="Tự động tạo hộp chữ 'check the comments to watch part 2' + bàn tay 👉 chỉ thẳng vào nút Comment trên khung UI Facebook"
       >
-        <Smartphone className="w-3 h-3 text-cyan-400 shrink-0" />
-        <span>🎯 Mẫu "Check Comments + 👉" (Chuẩn vị trí FB)</span>
+        <Smartphone className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+        <span>Mẫu "Check Comments + 👉" (Chuẩn FB)</span>
       </button>
 
       {/* Quick Emoji Picker Bar */}
-      <div className="flex items-center justify-between bg-gray-900/80 border border-gray-800 rounded-lg px-1.5 py-1">
-        <span className="text-[7.5px] text-gray-400 mr-1">Chèn nhanh:</span>
-        <div className="flex items-center gap-1 flex-wrap">
+      <div className="flex items-center justify-between bg-[#181c29] border border-[#252b3d] rounded-lg px-2.5 py-1.5">
+        <span className="text-[11px] text-slate-400 mr-1.5 shrink-0">Chèn nhanh:</span>
+        <div className="flex items-center gap-1 flex-wrap justify-end">
           {QUICK_EMOJIS.map((em) => (
             <button
               key={em}
               type="button"
               onClick={() => handleAddEmoji(em)}
-              className="w-5 h-5 rounded hover:bg-gray-700 flex items-center justify-center text-[11px] transition cursor-pointer"
+              className="w-6 h-6 rounded hover:bg-[#252b3d] flex items-center justify-center text-xs transition-colors cursor-pointer"
               title={`Thêm icon ${em}`}
             >
               {em}
@@ -255,15 +259,15 @@ export default function CustomTextInspector({
 
       {/* 3. Batch Sync Button for Custom Texts */}
       {customTexts.length > 0 && (
-        <div className="flex items-center gap-1">
+        <div className="flex items-center gap-1.5">
           <button
             type="button"
             onClick={onSyncCustomTextsToAll}
-            className="flex-1 py-1 px-2 bg-violet-900/50 hover:bg-violet-700/60 border border-violet-600/50 rounded-lg text-[8px] font-bold text-violet-200 transition cursor-pointer flex items-center justify-center gap-1"
+            className="flex-1 py-1.5 px-2.5 bg-[#1b2033] hover:bg-[#252b44] border border-indigo-500/40 rounded-lg text-xs font-semibold text-indigo-200 transition-colors cursor-pointer flex items-center justify-center gap-1.5"
             title="Copy toàn bộ các lớp chữ/icon tự do của clip này sang TẤT CẢ clip trong hàng đợi (giữ nguyên Tiêu đề riêng của từng clip)"
           >
-            <Sparkles className="w-2.5 h-2.5 text-amber-300" />
-            ↻ Đồng bộ Chữ tự do sang Tất cả Clip
+            <Sparkles className="w-3.5 h-3.5 text-amber-300" />
+            Đồng bộ chữ tự do sang tất cả clip
           </button>
           <button
             type="button"
@@ -271,7 +275,7 @@ export default function CustomTextInspector({
               onUpdateCustomTexts([], true);
               setSelCustomTextIdx(-1);
             }}
-            className="px-2 py-1 bg-red-950/50 hover:bg-red-900/70 border border-red-800/50 rounded-lg text-[8px] text-red-300 transition cursor-pointer"
+            className="px-2.5 py-1.5 bg-red-500/15 hover:bg-red-600 border border-red-500/35 rounded-lg text-xs font-medium text-red-200 hover:text-white transition-colors cursor-pointer"
             title="Xóa hết chữ tự do của clip này"
           >
             Xóa hết
@@ -281,11 +285,11 @@ export default function CustomTextInspector({
 
       {/* 4. List of Custom Text Layers */}
       {customTexts.length === 0 ? (
-        <p className="text-[8px] text-gray-500 text-center py-2 italic">
-          Chưa có lớp chữ tự do nào. Bấm "+ Thêm Chữ tự do" hoặc "🎯 Mẫu Check Comments + 👉" ở trên.
+        <p className="text-xs text-slate-500 text-center py-2.5">
+          Chưa có lớp chữ tự do nào. Bấm "+ Thêm Chữ tự do" hoặc "Mẫu Check Comments" ở trên.
         </p>
       ) : (
-        <div className="space-y-1 max-h-32 overflow-y-auto pr-0.5">
+        <div className="space-y-1.5 max-h-36 overflow-y-auto pr-0.5">
           {customTexts.map((t, idx) => {
             const isSel = selCustomTextIdx === idx;
             const hasTime = (t.start_time || 0) > 0.01 || (t.end_time || 0) > 0.01;
@@ -296,13 +300,13 @@ export default function CustomTextInspector({
                   setSelCustomTextIdx(idx);
                   onSelectLayer('custom_text', idx);
                 }}
-                className={`flex items-center justify-between gap-1 px-2 py-1 rounded-lg border text-[8.5px] cursor-pointer transition ${
+                className={`flex items-center justify-between gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs cursor-pointer transition-colors ${
                   isSel
-                    ? 'bg-amber-950/50 border-amber-500/80 text-amber-200 font-semibold'
-                    : 'bg-gray-900/70 border-gray-800 text-gray-300 hover:bg-gray-800/80'
+                    ? 'bg-indigo-600/20 border-indigo-500/70 text-white font-semibold'
+                    : 'bg-[#181c29] border-[#252b3d] text-slate-300 hover:bg-[#1e2334]'
                 }`}
               >
-                <div className="flex items-center gap-1.5 min-w-0 flex-1">
+                <div className="flex items-center gap-2 min-w-0 flex-1">
                   <input
                     type="checkbox"
                     checked={t.enabled !== false}
@@ -313,14 +317,14 @@ export default function CustomTextInspector({
                       );
                       onUpdateCustomTexts(next, true);
                     }}
-                    className="accent-amber-500 rounded cursor-pointer"
+                    className="accent-indigo-500 rounded cursor-pointer"
                   />
-                  <span className="text-amber-400 font-mono text-[7.5px]">#{idx + 1}</span>
+                  <span className="text-indigo-300 font-mono tabular-nums text-[11px]">#{idx + 1}</span>
                   <span className="truncate">{t.text || '(Trống)'}</span>
                 </div>
                 <div className="flex items-center gap-1 shrink-0">
                   {hasTime && (
-                    <span className="text-[7px] font-mono bg-cyan-950/80 text-cyan-300 px-1 rounded">
+                    <span className="text-[11px] font-mono tabular-nums bg-cyan-950/80 text-cyan-300 px-1.5 py-0.5 rounded">
                       {(t.start_time || 0).toFixed(1)}s-
                       {(t.end_time || 0) > 0 ? `${Number(t.end_time).toFixed(1)}s` : 'Hết'}
                     </span>
@@ -331,10 +335,10 @@ export default function CustomTextInspector({
                       e.stopPropagation();
                       duplicateIdx(idx);
                     }}
-                    className="p-0.5 text-gray-400 hover:text-indigo-300"
+                    className="p-1 rounded text-slate-400 hover:text-indigo-300 hover:bg-[#252b3d] transition-colors"
                     title="Nhân bản"
                   >
-                    <Copy className="w-2.5 h-2.5" />
+                    <Copy className="w-3.5 h-3.5" />
                   </button>
                   <button
                     type="button"
@@ -342,10 +346,10 @@ export default function CustomTextInspector({
                       e.stopPropagation();
                       deleteIdx(idx);
                     }}
-                    className="p-0.5 text-gray-400 hover:text-red-400"
+                    className="p-1 rounded text-slate-400 hover:text-red-400 hover:bg-red-950/40 transition-colors"
                     title="Xóa"
                   >
-                    <Trash2 className="w-2.5 h-2.5" />
+                    <Trash2 className="w-3.5 h-3.5" />
                   </button>
                 </div>
               </div>
@@ -356,13 +360,13 @@ export default function CustomTextInspector({
 
       {/* 5. Property Controls for Selected Custom Text Layer */}
       {selItem && (
-        <div className="p-2 rounded-lg bg-gray-900/70 border border-amber-500/30 space-y-2 mt-1">
+        <div className="p-3 rounded-xl bg-[#181c29] border border-[#343d56] space-y-2.5 mt-1">
           <div className="flex items-center justify-between">
-            <span className="text-[8.5px] font-bold text-amber-300">
-              ✏️ Đang chỉnh Lớp #{selCustomTextIdx + 1}
+            <span className="text-xs font-bold text-indigo-300">
+              Đang chỉnh lớp #{selCustomTextIdx + 1}
             </span>
-            <span className="text-[7.5px] text-gray-400 font-mono">
-              X:{selItem.x ?? 0} • Y:{selItem.y ?? 1290}
+            <span className="text-[11px] text-slate-400 font-mono tabular-nums">
+              X:{selItem.x ?? 0} · Y:{selItem.y ?? defaultY}
             </span>
           </div>
 
@@ -372,12 +376,12 @@ export default function CustomTextInspector({
             onBlur={(e) => patchSelected({ text: e.target.value }, true)}
             rows={2}
             placeholder="Nhập nội dung chữ hoặc emoji..."
-            className="w-full bg-gray-950 border border-gray-800 rounded-lg p-1.5 text-[10px] text-white outline-none focus:border-amber-500 resize-none"
+            className="w-full bg-[#12151f] border border-[#252b3d] rounded-lg p-2 text-xs text-white outline-none focus:border-indigo-500 resize-none"
           />
 
-          <div className="grid grid-cols-2 gap-1.5">
+          <div className="grid grid-cols-2 gap-2">
             <div>
-              <label className="text-[8px] text-gray-500 block mb-0.5">Font</label>
+              <label className="text-xs text-slate-400 block mb-1">Font chữ</label>
               <FontPicker
                 value={selItem.font_name || 'impact'}
                 onChange={(v) => patchSelected({ font_name: v })}
@@ -393,38 +397,38 @@ export default function CustomTextInspector({
             />
           </div>
 
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex gap-2">
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <div className="flex gap-2.5">
               <Toggle
-                label="Bold"
+                label="Đậm"
                 value={selItem.font_bold !== false}
                 onChange={(v) => patchSelected({ font_bold: v })}
               />
               <Toggle
-                label="Italic"
+                label="Nghiêng"
                 value={Boolean(selItem.font_italic)}
                 onChange={(v) => patchSelected({ font_italic: v })}
               />
               <Toggle
-                label="AA"
+                label="IN HOA"
                 value={Boolean(selItem.uppercase)}
                 onChange={(v) => patchSelected({ uppercase: v })}
               />
             </div>
             <div className="flex gap-1">
               {[
-                ['left', <AlignLeft className="w-3 h-3" />],
-                ['center', <AlignCenter className="w-3 h-3" />],
-                ['right', <AlignRight className="w-3 h-3" />],
+                ['left', <AlignLeft className="w-3.5 h-3.5" />],
+                ['center', <AlignCenter className="w-3.5 h-3.5" />],
+                ['right', <AlignRight className="w-3.5 h-3.5" />],
               ].map(([v, ico]) => (
                 <button
                   key={v}
                   type="button"
                   onClick={() => patchSelected({ text_align: v })}
-                  className={`px-1.5 py-1 rounded flex items-center justify-center transition text-xs ${
+                  className={`px-2 py-1.5 rounded-lg flex items-center justify-center transition-colors text-xs ${
                     (selItem.text_align || 'center') === v
-                      ? 'bg-amber-600 text-white'
-                      : 'bg-gray-800 text-gray-400'
+                      ? 'bg-indigo-600 text-white'
+                      : 'bg-[#12151f] text-slate-400 hover:text-white border border-[#252b3d]'
                   }`}
                 >
                   {ico}
@@ -442,13 +446,13 @@ export default function CustomTextInspector({
 
           {/* Box Mode */}
           <div>
-            <p className="text-[8px] text-gray-500 mb-1">Kiểu hộp nền</p>
+            <p className="text-xs text-slate-400 mb-1.5">Kiểu hộp nền</p>
             <div className="grid grid-cols-4 gap-1">
               {[
-                ['frame', '⬜ Hộp'],
-                ['capcut', '✨ CapCut'],
-                ['badges', '🏷️ Thanh'],
-                ['none', '🚫 Trong suốt'],
+                ['frame', 'Hộp'],
+                ['capcut', 'CapCut'],
+                ['badges', 'Thanh'],
+                ['none', 'Không nền'],
               ].map(([v, lbl]) => (
                 <button
                   key={v}
@@ -459,10 +463,10 @@ export default function CustomTextInspector({
                       box_opacity: v === 'none' ? 0 : Math.max(20, selItem.box_opacity || 90),
                     })
                   }
-                  className={`py-1 rounded text-[7.5px] font-medium transition text-center ${
+                  className={`py-1.5 px-1 rounded-lg text-[11px] font-medium transition-colors text-center ${
                     (selItem.box_mode || 'frame') === v
-                      ? 'bg-amber-600 text-white shadow'
-                      : 'bg-gray-800 text-gray-400 hover:text-gray-200'
+                      ? 'bg-indigo-600 text-white'
+                      : 'bg-[#12151f] text-slate-400 hover:text-white border border-[#252b3d]'
                   }`}
                 >
                   {lbl}
@@ -479,7 +483,7 @@ export default function CustomTextInspector({
                 onChange={(v) => patchSelected({ box_bg_color_hex: v })}
                 presets={['#000000', '#222222', '#dc2626', '#2563eb', '#7c3aed', '#ffffff']}
               />
-              <div className="grid grid-cols-2 gap-1.5">
+              <div className="grid grid-cols-2 gap-2">
                 <Slider
                   label="Độ đậm nền"
                   value={selItem.box_opacity ?? 90}
@@ -501,8 +505,8 @@ export default function CustomTextInspector({
           )}
 
           {/* Stroke */}
-          <div className="flex items-center justify-between py-1 border-t border-gray-800/60">
-            <span className="text-[8.5px] text-gray-300 font-semibold">Viền chữ (Stroke)</span>
+          <div className="flex items-center justify-between py-1 border-t border-[#252b3d]">
+            <span className="text-xs text-slate-200 font-semibold">Viền chữ</span>
             <Toggle
               label=""
               value={selItem.stroke_enabled !== false && (selItem.stroke_width ?? 0) > 0}
@@ -515,7 +519,7 @@ export default function CustomTextInspector({
             />
           </div>
           {selItem.stroke_enabled !== false && (selItem.stroke_width ?? 0) > 0 && (
-            <div className="grid grid-cols-2 gap-1.5">
+            <div className="grid grid-cols-2 gap-2">
               <Slider
                 label="Độ dày viền"
                 value={selItem.stroke_width ?? 2}
@@ -534,20 +538,20 @@ export default function CustomTextInspector({
           )}
 
           {/* Position & Rotation */}
-          <div className="grid grid-cols-2 gap-1.5 pt-1 border-t border-gray-800/60">
+          <div className="grid grid-cols-2 gap-2 pt-1.5 border-t border-[#252b3d]">
             <Slider
               label="Vị trí ngang (X)"
               value={selItem.x ?? 0}
-              min={-500}
-              max={500}
+              min={-(frameW / 2 - 40)}
+              max={frameW / 2 - 40}
               onChange={(v) => patchSelected({ x: v })}
               unit="px"
             />
             <Slider
               label="Vị trí dọc (Y)"
-              value={selItem.y ?? 1300}
+              value={selItem.y ?? defaultY}
               min={20}
-              max={1880}
+              max={frameH - 40}
               onChange={(v) => patchSelected({ y: v })}
               unit="px"
             />
@@ -570,15 +574,15 @@ export default function CustomTextInspector({
           </div>
 
           {/* Timing: Start Time / End Time */}
-          <div className="pt-1.5 border-t border-gray-800/60 space-y-1.5">
+          <div className="pt-2 border-t border-[#252b3d] space-y-2">
             <div className="flex items-center justify-between">
-              <span className="text-[8px] font-bold text-cyan-300 flex items-center gap-1">
-                <Clock className="w-2.5 h-2.5" /> Thời gian xuất hiện (0 = Hiện suốt clip)
+              <span className="text-xs font-semibold text-indigo-300 flex items-center gap-1.5">
+                <Clock className="w-3.5 h-3.5" /> Thời gian hiện (0 = suốt clip)
               </span>
             </div>
-            <div className="grid grid-cols-2 gap-1.5">
+            <div className="grid grid-cols-2 gap-2">
               <div>
-                <label className="text-[7.5px] text-gray-400 block mb-0.5">Bắt đầu (giây)</label>
+                <label className="text-[11px] text-slate-400 block mb-1">Bắt đầu (giây)</label>
                 <input
                   type="number"
                   min={0}
@@ -587,11 +591,11 @@ export default function CustomTextInspector({
                   onChange={(e) =>
                     patchSelected({ start_time: Math.max(0, parseFloat(e.target.value) || 0) })
                   }
-                  className="w-full bg-gray-950 border border-gray-800 rounded px-1.5 py-0.5 text-[9px] text-cyan-200 font-mono"
+                  className="w-full bg-[#12151f] border border-[#252b3d] rounded-lg px-2 py-1 text-xs text-slate-100 font-mono tabular-nums outline-none focus:border-indigo-500"
                 />
               </div>
               <div>
-                <label className="text-[7.5px] text-gray-400 block mb-0.5">
+                <label className="text-[11px] text-slate-400 block mb-1">
                   Kết thúc (0 = hết clip)
                 </label>
                 <input
@@ -602,17 +606,17 @@ export default function CustomTextInspector({
                   onChange={(e) =>
                     patchSelected({ end_time: Math.max(0, parseFloat(e.target.value) || 0) })
                   }
-                  className="w-full bg-gray-950 border border-gray-800 rounded px-1.5 py-0.5 text-[9px] text-cyan-200 font-mono"
+                  className="w-full bg-[#12151f] border border-[#252b3d] rounded-lg px-2 py-1 text-xs text-slate-100 font-mono tabular-nums outline-none focus:border-indigo-500"
                 />
               </div>
             </div>
-            <div className="flex gap-1">
+            <div className="flex gap-1.5">
               <button
                 type="button"
                 onClick={() => patchSelected({ start_time: 0, end_time: 0 })}
-                className="flex-1 py-0.5 bg-gray-800 hover:bg-gray-700 text-gray-300 rounded text-[7.5px] cursor-pointer"
+                className="flex-1 py-1.5 bg-[#12151f] hover:bg-[#22283a] border border-[#252b3d] text-slate-300 rounded-lg text-[11px] font-medium cursor-pointer transition-colors"
               >
-                Hiện suốt clip
+                Suốt clip
               </button>
               <button
                 type="button"
@@ -623,18 +627,18 @@ export default function CustomTextInspector({
                     end_time: 0,
                   });
                 }}
-                className="flex-1 py-0.5 bg-cyan-950/70 hover:bg-cyan-900/80 border border-cyan-700/50 text-cyan-200 rounded text-[7.5px] cursor-pointer"
+                className="flex-1 py-1.5 bg-[#12151f] hover:bg-indigo-600/20 border border-indigo-500/35 text-indigo-200 rounded-lg text-[11px] font-medium cursor-pointer transition-colors"
               >
-                ⏱️ Chỉ 5s cuối clip
+                5s cuối clip
               </button>
               <button
                 type="button"
                 onClick={() =>
                   patchSelected({ start_time: parseFloat(currentTime.toFixed(1)) })
                 }
-                className="flex-1 py-0.5 bg-gray-800 hover:bg-gray-700 text-amber-300 rounded text-[7.5px] cursor-pointer"
+                className="flex-1 py-1.5 bg-[#12151f] hover:bg-amber-500/20 border border-amber-500/35 text-amber-200 rounded-lg text-[11px] font-medium tabular-nums cursor-pointer transition-colors"
               >
-                Từ giây {currentTime.toFixed(1)}s
+                Từ {currentTime.toFixed(1)}s
               </button>
             </div>
           </div>
