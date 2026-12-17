@@ -1,8 +1,8 @@
 {
-  "version": "2.13.1",
-  "min_required_version": "2.13.1",
+  "version": "2.14.0",
+  "min_required_version": "2.14.0",
   "force_update": true,
-  "release_date": "2026-11-10",
-  "changelog": "- Bổ sung thông tin Bản quyền Nguyễn Phú Hưng & Hỗ trợ kỹ thuật qua Zalo (0372859185) kèm mã QR quét trực tiếp\n- Khóa phiên bản cũ bắt buộc nâng cấp (Mandatory Version Gate) & tự động dọn sạch 100% file bản cũ khi cập nhật qua Launcher\n- Vượt giới hạn Rate-Limit 60 lần/giờ của GitHub API khi nhiều máy chung mạng WiFi cùng kiểm tra bản mới\n- Nâng cấp tải và cắt cảnh YouTube sau phân tích lên 3 luồng chạy song song (ThreadPoolExecutor 3 workers), giữ nguyên thứ tự mã định danh và đẩy clip realtime sang Tab 2\n- Thêm hệ thống Layer Chữ & Emoji tự do kiểu CapCut & khung ướm thử điện thoại Facebook Reels\n- Nâng cấp Tra Cứu Mã Video Hàng Loạt & khắc phục triệt để lỗi tải cắt đoạn YouTube",
-  "download_url": "https://github.com/HungYeager/auto-highlight/releases/download/v2.13.1/OpenCutStudio_v2.13.1.zip"
+  "release_date": "2026-12-17",
+  "changelog": "- Thêm chế độ phân tích \"Dài 3–5p\": tìm cảnh trọn vẹn 3–5 phút (cả tab Phân tích và YouTube AI)\n- Chọn khung xuất video: 9:16 Dọc, 16:9 Ngang, 1:1 Vuông, 4:5 Feed (tab Chỉnh sửa → Khung). Khung xem trước đổi theo, kéo thả tiêu đề / phụ đề / chữ / làm mờ đúng vị trí khi xuất\n- \"Chất lượng xuất\" 1080p / 720p / 540p áp dụng cho mọi khung; sửa lỗi tiêu đề bị lệch khi xuất 720p / 540p\n- Thêm công tắc \"📝 Kèm tiêu đề\" (tab Phân tích và YouTube AI): tắt để gửi clip sang Chỉnh sửa không kèm tiêu đề, vẫn giữ gợi ý AI",
+  "download_url": "https://github.com/HungYeager/auto-highlight/releases/download/v2.14.0/OpenCutStudio_v2.14.0.zip"
 }
