@@ -1,8 +1,8 @@
 {
-  "version": "2.14.0",
-  "min_required_version": "2.14.0",
+  "version": "2.14.1",
+  "min_required_version": "2.14.1",
   "force_update": true,
-  "release_date": "2026-12-17",
-  "changelog": "- Thêm chế độ phân tích \"Dài 3–5p\": tìm cảnh trọn vẹn 3–5 phút (cả tab Phân tích và YouTube AI)\n- Chọn khung xuất video: 9:16 Dọc, 16:9 Ngang, 1:1 Vuông, 4:5 Feed (tab Chỉnh sửa → Khung). Khung xem trước đổi theo, kéo thả tiêu đề / phụ đề / chữ / làm mờ đúng vị trí khi xuất\n- \"Chất lượng xuất\" 1080p / 720p / 540p áp dụng cho mọi khung; sửa lỗi tiêu đề bị lệch khi xuất 720p / 540p\n- Thêm công tắc \"📝 Kèm tiêu đề\" (tab Phân tích và YouTube AI): tắt để gửi clip sang Chỉnh sửa không kèm tiêu đề, vẫn giữ gợi ý AI",
-  "download_url": "https://github.com/HungYeager/auto-highlight/releases/download/v2.14.0/OpenCutStudio_v2.14.0.zip"
+  "release_date": "2026-12-23",
+  "changelog": "- Nhập video vào tab Chỉnh sửa nhanh như CapCut: dùng thẳng file gốc, không sao chép; kéo thả 50 video vào đủ 50/50\n- Xuất video nhanh hơn: ưu tiên CPU cao cho ffmpeg, tự dừng khi render bị treo, bỏ lớp nền mờ khi clip đã kín khung\n- Sửa lỗi chữ tự do (và ảnh/video chèn, khung crop) không hiện trên Live Preview nhưng vẫn có khi xuất video\n- Chấm điểm chính xác hơn: cảnh thiếu điểm bị loại thay vì tự cho 7 điểm, đọc đúng điểm dạng \"8/10\"; mốc giờ sai trên màn hình bodycam không còn bị cắt nhầm về cuối video\n- Video dài hơn 60 phút cắt đúng độ dài cảnh\n- Tải video lên không còn ngốn RAM; lịch sử mã video và Hàng đợi chỉnh sửa được sao lưu thay vì bị xóa khi file đọc lỗi",
+  "download_url": "https://github.com/HungYeager/auto-highlight/releases/download/v2.14.1/OpenCutStudio_v2.14.1.zip"
 }
