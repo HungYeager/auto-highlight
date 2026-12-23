@@ -1217,6 +1217,11 @@ def ts_to_seconds(ts: str) -> float:
         return 0.0
 
 
+def seconds_to_ts(sec: float) -> str:
+    sec = max(0.0, float(sec))
+    return f"{int(sec // 3600):02d}:{int((sec % 3600) // 60):02d}:{int(sec % 60):02d}"
+
+
 def extract_json(text: str) -> Optional[dict]:
     if not text or not isinstance(text, str):
         return None
@@ -1645,6 +1650,22 @@ def _deduplicate_overlapping_candidates(candidates: List[Dict[str, Any]]) -> Lis
     return kept
 
 
+def _parse_viral_score(raw: Any) -> Optional[float]:
+    """Gemini's viral_score on 0-10 ("8/10" -> 8.0); None when missing or unreadable."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+    else:
+        m = re.search(r"-?\d+(?:\.\d+)?", str(raw))
+        if not m:
+            return None
+        val = float(m.group())
+    if not math.isfinite(val):
+        return None
+    return round(min(10.0, max(0.0, val)), 1)
+
+
 def analyze_video(client, sdk: str, remote, video_name: str,
                   log: ToolLogger, stop: threading.Event,
                   vid_duration: Optional[float] = None,
@@ -1654,11 +1675,14 @@ def analyze_video(client, sdk: str, remote, video_name: str,
                   mode: str = "short",
                   min_viral_score: Optional[float] = 6.0,
                   clip_duration: Optional[int] = None,
-                  custom_title_prompt: Optional[str] = None) -> dict:
+                  custom_title_prompt: Optional[str] = None,
+                  time_scale: float = 1.0) -> dict:
     """Analyze a video for viral highlights.
 
     mode='short' : find peak moments matching target clip_duration (default 16s).
     mode='story' / 'long' : find self-contained scenes within STORY_RANGES[mode].
+    time_scale   : speedup of an uploaded timelapse; returned times stay on that timeline
+                   (callers map them back with server._scale_candidates_back).
     """
     target_model = model_name or MODEL_NAME
     if stop.is_set():
@@ -1669,6 +1693,10 @@ def analyze_video(client, sdk: str, remote, video_name: str,
     min_kept = _resolve_min_kept_score(min_viral_score)
     is_scene = mode in STORY_RANGES
     scene_lo, scene_hi = STORY_RANGES.get(mode, (MIN_STORY_DUR, MAX_STORY_DUR))
+    if time_scale > 1.0:
+        # Gemini watches the sped-up copy: ask for lengths on that timeline so they map back to the real ones.
+        target_clip_dur = max(5, round(target_clip_dur / time_scale))
+        scene_lo, scene_hi = round(scene_lo / time_scale), round(scene_hi / time_scale)
     _min_dur = scene_lo if is_scene else target_clip_dur
 
     duration_hint = ""
@@ -1867,40 +1895,19 @@ def analyze_video(client, sdk: str, remote, video_name: str,
         snippet = (raw[:400] if raw else "None")
         raise ValueError(f"No candidates in response:\n{snippet}")
     raw_candidates = parsed.get("candidates", [])
-    cleaned_candidates = []
 
-    # Strip preamble labels Gemini sometimes adds inside title strings and filter by score
-    for idx, cand in enumerate(raw_candidates):
-        # Extract and normalize viral_score
-        raw_score = cand.get("viral_score") if cand.get("viral_score") is not None else cand.get("score")
-        try:
-            score_val = round(float(raw_score), 1) if raw_score is not None else 7.0
-        except (ValueError, TypeError):
-            score_val = 7.0
-        cand["viral_score"] = score_val
-
-        # Programmatic quality gate: filter out candidates below min_kept
-        if min_kept > 0 and score_val < min_kept:
-            log.dim(f"   [Filtered] Candidate #{cand.get('id', idx+1)} at {cand.get('start_time')} omitted (Score: {score_val}/10 < {min_kept})")
-            continue
-
+    def _normalize(cand: Dict[str, Any]) -> Dict[str, Any]:
+        """Clean titles, set clip_duration and HH:MM:SS start/end for one candidate."""
         if "suggested_titles" in cand:
-            cand["suggested_titles"] = [
-                _clean_title_str(t) for t in cand["suggested_titles"] if t
-            ]
-            cand["suggested_titles"] = [t for t in cand["suggested_titles"] if t][:TITLE_COUNT]
-
-        # Ensure candidate has a default title
+            cleaned = [_clean_title_str(t) for t in cand["suggested_titles"] if t]
+            cand["suggested_titles"] = [t for t in cleaned if t][:TITLE_COUNT]
         if not cand.get("title") and cand.get("suggested_titles"):
             cand["title"] = cand["suggested_titles"][0]
 
-        # Tính clip_duration cho từng candidate từ end_time - start_time (Story Mode)
-        # Short Mode: dùng target_clip_dur
+        # Story/long: scene length from end_time - start_time; short: the target length.
         if is_scene and "end_time" in cand and "start_time" in cand:
             try:
-                end_sec   = ts_to_seconds(cand["end_time"])
-                start_sec = ts_to_seconds(cand["start_time"])
-                dur_calc  = end_sec - start_sec
+                dur_calc = ts_to_seconds(str(cand["end_time"])) - ts_to_seconds(str(cand["start_time"]))
                 cand["clip_duration"] = int(max(scene_lo, min(scene_hi, dur_calc))) \
                     if dur_calc > 0 else (scene_lo + scene_hi) // 2
             except Exception:
@@ -1908,44 +1915,49 @@ def analyze_video(client, sdk: str, remote, video_name: str,
         else:
             cand["clip_duration"] = target_clip_dur
 
-        # Normalize start_time and end_time into standard HH:MM:SS
         dur = float(cand.get("clip_duration") or target_clip_dur)
         raw_start = str(cand.get("start_time", "00:00:00")).strip()
         parts = raw_start.split(":")
         start_sec = ts_to_seconds(raw_start)
-
-        # Timestamp self-healing: if Gemini outputs MM:SS:00 (e.g. 08:52:00 instead of 00:08:52)
+        in_video = True
         if vid_duration and vid_duration > 0:
-            if start_sec > vid_duration:
-                if len(parts) == 3:
-                    try:
-                        alt_sec = int(parts[0]) * 60 + int(parts[1]) + float(parts[2]) / 60.0
-                        if alt_sec <= vid_duration:
-                            start_sec = alt_sec
-                    except (ValueError, IndexError):
-                        pass
-                elif len(parts) == 2:
-                    try:
-                        alt_sec = int(parts[0]) * 60 + float(parts[1])
-                        if alt_sec <= vid_duration:
-                            start_sec = alt_sec
-                    except (ValueError, IndexError):
-                        pass
-            start_sec = max(0.0, min(start_sec, max(0.0, vid_duration - dur)))
-
-        h = int(start_sec // 3600)
-        m = int((start_sec % 3600) // 60)
-        s = int(start_sec % 60)
-        cand["start_time"] = f"{h:02d}:{m:02d}:{s:02d}"
+            # Timestamp self-healing: Gemini sometimes writes MM:SS:00 (08:52:00 meaning 00:08:52).
+            if start_sec > vid_duration and len(parts) in (2, 3):
+                try:
+                    alt_sec = (int(parts[0]) * 60 + int(parts[1]) + float(parts[2]) / 60.0) if len(parts) == 3 \
+                        else (int(parts[0]) * 60 + float(parts[1]))
+                    if alt_sec <= vid_duration:
+                        start_sec = alt_sec
+                except (ValueError, IndexError):
+                    pass
+            # A start past the end is a misread HUD wall clock: leave it out of range so callers re-ask
+            # Gemini; clamping it silently turned every such scene into "the last 16 seconds".
+            in_video = start_sec <= vid_duration
+            if in_video:
+                start_sec = max(0.0, min(start_sec, max(0.0, vid_duration - dur)))
 
         end_sec = start_sec + dur
-        if vid_duration and vid_duration > 0:
+        if vid_duration and vid_duration > 0 and in_video:
             end_sec = min(vid_duration, end_sec)
-        eh = int(end_sec // 3600)
-        em = int((end_sec % 3600) // 60)
-        es = int(end_sec % 60)
-        cand["end_time"] = f"{eh:02d}:{em:02d}:{es:02d}"
-        cleaned_candidates.append(cand)
+        cand["start_time"] = seconds_to_ts(start_sec)
+        cand["end_time"] = seconds_to_ts(end_sec)
+        return cand
+
+    cleaned_candidates = []
+    for idx, cand in enumerate(raw_candidates):
+        raw_score = cand.get("viral_score") if cand.get("viral_score") is not None else cand.get("score")
+        score_val = _parse_viral_score(raw_score)
+        if score_val is None:
+            # Unscored scenes used to default to 7.0, which always passed the default threshold (>= 7).
+            log.dim(f"   [No score] Candidate #{cand.get('id', idx+1)} at {cand.get('start_time')} has no readable viral_score ({raw_score!r})")
+            score_val = 0.0
+        cand["viral_score"] = score_val
+
+        # Programmatic quality gate: filter out candidates below min_kept
+        if min_kept > 0 and score_val < min_kept:
+            log.dim(f"   [Filtered] Candidate #{cand.get('id', idx+1)} at {cand.get('start_time')} omitted (Score: {score_val}/10 < {min_kept})")
+            continue
+        cleaned_candidates.append(_normalize(cand))
 
     # Sort chronologically and deduplicate overlapping candidates
     cleaned_candidates = _deduplicate_overlapping_candidates(cleaned_candidates)
@@ -1954,25 +1966,7 @@ def analyze_video(client, sdk: str, remote, video_name: str,
     # keep the single highest-scoring candidate so the video isn't left empty without explanation.
     if not cleaned_candidates and raw_candidates and min_kept > 0:
         log.warn(f"[{video_name}] Tất cả cảnh đều có điểm < {min_kept}/10. Giữ lại cảnh có điểm cao nhất.")
-        best_cand = max(raw_candidates, key=lambda c: float(c.get("viral_score", 0.0)))
-        if "suggested_titles" in best_cand:
-            best_cand["suggested_titles"] = [
-                _clean_title_str(t) for t in best_cand["suggested_titles"] if t
-            ][:TITLE_COUNT]
-        dur = float(best_cand.get("clip_duration") or target_clip_dur)
-        raw_start = str(best_cand.get("start_time", "00:00:00")).strip()
-        start_sec = ts_to_seconds(raw_start)
-        h = int(start_sec // 3600)
-        m = int((start_sec % 3600) // 60)
-        s = int(start_sec % 60)
-        best_cand["start_time"] = f"{h:02d}:{m:02d}:{s:02d}"
-        end_sec = start_sec + dur
-        eh = int(end_sec // 3600)
-        em = int((end_sec % 3600) // 60)
-        es = int(end_sec % 60)
-        best_cand["end_time"] = f"{eh:02d}:{em:02d}:{es:02d}"
-        if not best_cand.get("title") and best_cand.get("suggested_titles"):
-            best_cand["title"] = best_cand["suggested_titles"][0]
+        best_cand = _normalize(max(raw_candidates, key=lambda c: c["viral_score"]))
         best_cand["id"] = 1
         cleaned_candidates.append(best_cand)
 
@@ -2508,6 +2502,10 @@ def _probe_media_summary(src: Path) -> dict:
                     if w_val > 0 and h_val > 0:
                         summary["width"] = w_val
                         summary["height"] = h_val
+                        summary["probed"] = True  # width/height are real, not the 1920x1080 fallback
+                    _rot = (stream.get("tags") or {}).get("rotate") or next(
+                        (sd["rotation"] for sd in stream.get("side_data_list") or [] if "rotation" in sd), 0)
+                    summary["rotation"] = int(float(_rot))
                 except Exception:
                     pass
                 if summary["duration"] <= 0.0 and stream.get("duration") is not None:
@@ -5121,6 +5119,11 @@ def _burn_subtitles_pass(src: Path, srt_path: Path, st: dict,
         except Exception: pass
 
 
+# A hung NVENC session (e.g. GPU driver reinstalled mid-render) keeps ffmpeg alive printing the same
+# time= forever; 5 min leaves room for a first-run fontconfig cache build before the first frame.
+FFMPEG_STALL_SECS = 300
+
+
 def _run_ffmpeg_render(
     cmd: list,
     stop_event,
@@ -5142,6 +5145,7 @@ def _run_ffmpeg_render(
         RuntimeError:     if the render exceeds the dynamic timeout.
     """
     stderr_lines: list[str] = []
+    last_progress = [time.time(), -1.0]  # [wall time time= last advanced, last time= seconds]
 
     def _read_stderr(proc):
         import re as _re
@@ -5151,16 +5155,20 @@ def _run_ffmpeg_render(
             stderr_lines.append(line)
             if stderr_out is not None:
                 stderr_out.append(line)
-            if progress_cb and vid_dur_secs > 0:
-                m = _tp.search(line)
-                if m:
-                    t = int(m.group(1))*3600 + int(m.group(2))*60 + float(m.group(3))
+            m = _tp.search(line)
+            if m:
+                t = int(m.group(1))*3600 + int(m.group(2))*60 + float(m.group(3))
+                if t > last_progress[1]:
+                    last_progress[:] = [time.time(), t]
+                if progress_cb and vid_dur_secs > 0:
                     progress_cb(min(t / vid_dur_secs, 0.99))
 
     try:
         proc = subprocess.Popen(
             cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
             text=True, encoding="utf-8", errors="replace",
+            # Measured ~2x faster when CapCut/yt-dlp saturate the CPU; not HIGH so the desktop stays usable.
+            creationflags=getattr(subprocess, "ABOVE_NORMAL_PRIORITY_CLASS", 0),
         )
         import threading as _thr
         _st = _thr.Thread(target=_read_stderr, args=(proc,), daemon=True)
@@ -5181,6 +5189,12 @@ def _run_ffmpeg_render(
                     f"FFmpeg render timed out (blur_boxes={n_blur}, "
                     f"timeout={timeout_secs // 60}min). "
                     "Reduce blur boxes or use GPU encoder."
+                )
+            if time.time() - last_progress[0] > FFMPEG_STALL_SECS:
+                proc.kill()
+                raise RuntimeError(
+                    f"FFmpeg stalled: no progress for {FFMPEG_STALL_SECS}s "
+                    "(GPU driver reset/update or disk hang?)"
                 )
             time.sleep(0.3)
         _st.join(timeout=5)
@@ -5605,7 +5619,23 @@ def render_reup(clip: Path, dst: Path, title: str,
     else:
         comp = f"[bg][fg]overlay=((W-w)/2{vx_expr}):((H-h)/2{vy_expr}){_comp_shortest}[comp0]"
 
-    parts   = [bg_filter, *fg_extra_parts, comp]
+    _sw, _sh = _media_info["width"], _media_info["height"]
+    if abs(_media_info.get("rotation", 0)) % 180 == 90:  # ffmpeg autorotates, swapping frame dims
+        _sw, _sh = _sh, _sw
+    # An opaque, unshifted fg that exactly fills the canvas hides the blurred bg completely:
+    # skip computing it (bit-identical output, ~1.3x faster on full-frame 16:9 NVENC exports).
+    _fg_fills_canvas = (
+        _media_info.get("probed") and not _effective_bg_path
+        and not (cpt or cpb or cpl or cpr or video_x_offset or video_y_offset)
+        and not st.get("smart_zoom", False) and not st.get("micro_rotate", False)
+        and int(W * vw_scale / 2) * 2 == W               # same float math as the fg scale= expression
+        and int(W * (_sh / _sw) * vh_scale / 2) * 2 == H
+    )
+    if _fg_fills_canvas:
+        # Pixel formats the overlay's default yuv420 mode would have handed downstream.
+        parts = [*fg_extra_parts, "[fg]format=yuv420p|yuvj420p|yuva420p|nv12|nv21[comp0]"]
+    else:
+        parts = [bg_filter, *fg_extra_parts, comp]
     current = "comp0"
 
     # ── 1. Blur / Delogo boxes (watermark / logo concealment on source video) ─

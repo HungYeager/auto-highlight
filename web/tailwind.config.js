@@ -7,6 +7,9 @@ export default {
   darkMode: "class",
   theme: {
     extend: {
+      // Stage layers use z-25/z-35 (between title z-30 and the default steps); without these the classes
+      // were never generated, so free text and overlays fell under the z-1 video canvas in Live Preview.
+      zIndex: { 25: '25', 35: '35' },
       colors: {
         studio: {
           canvas: "#07080b",

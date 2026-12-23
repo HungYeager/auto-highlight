@@ -109,6 +109,25 @@ class TestExportResilience(unittest.TestCase):
         self.assertEqual(len(failed), 1)
         self.assertIn("corrupt video data", failed[0]["error"])
 
+    @patch("server.render_reup")
+    def test_export_never_overwrites_linked_source(self, mock_render):
+        """A clip imported in place from the export folder must not be rendered over itself."""
+        import tempfile
+        out = Path(tempfile.mkdtemp(prefix="test_export_collide_"))
+        src = out / "video" / "H17120301_Police Surprise.mp4"
+        src.parent.mkdir(parents=True)
+        src.write_bytes(b"original")
+        dsts = []
+        mock_render.side_effect = lambda **kw: dsts.append(Path(kw["dst"]))
+
+        req = QueueExportRequest(items=[QueueExportItem(clip_path=str(src), state={"subtitles": False})],
+                                 threads=1, encoder="libx264", naming_cfg={"naming_mode": "default"})
+        _run_queue_export_inner(req, total_overall=1, completed_offset=0, target_dir=str(out))
+
+        self.assertEqual(len(dsts), 1)
+        self.assertNotEqual(dsts[0].resolve(), src.resolve())
+        self.assertEqual(src.read_bytes(), b"original")
+
 
 if __name__ == "__main__":
     unittest.main()

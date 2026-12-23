@@ -99,6 +99,28 @@ class TestRunFFmpegRender(unittest.TestCase):
         with patch("subprocess.Popen", return_value=_FakeProc(0)):
             self.assertEqual(_run_ffmpeg_render(**self._d(title_img=None)), 0)
 
+    def test_stall_kills_hung_ffmpeg(self):
+        # NVENC hung by a GPU driver reinstall: ffmpeg stays alive, time= never advances.
+        class _Hung(_FakeProc):
+            killed = False
+            def poll(self): return -9 if self.killed else None
+            def kill(self): self.killed = True
+        proc = _Hung(0, ["frame=10 fps=0.0 time=00:00:01.00 speed=0x"] * 3)
+        with patch("subprocess.Popen", return_value=proc), patch("app.FFMPEG_STALL_SECS", 0.5):
+            t0 = time.monotonic()
+            with self.assertRaisesRegex(RuntimeError, "stalled"):
+                _run_ffmpeg_render(**self._d())
+        self.assertTrue(proc.killed)
+        self.assertLess(time.monotonic() - t0, 5)
+
+    def test_render_runs_above_normal_priority(self):
+        # Under CPU contention (CapCut, downloads) AboveNormal measured ~2x faster with identical output.
+        import subprocess as _sp
+        with patch("subprocess.Popen", return_value=_FakeProc(0)) as mock_popen:
+            _run_ffmpeg_render(**self._d())
+        flag = getattr(_sp, "ABOVE_NORMAL_PRIORITY_CLASS", 0)
+        self.assertEqual(mock_popen.call_args.kwargs.get("creationflags", 0) & flag, flag)
+
     def test_timeout_formula(self):
         for n, exp in [(0,600),(5,660),(10,720),(200,2400)]:
             self.assertEqual(min(2400, 600+(n//5)*60), exp)

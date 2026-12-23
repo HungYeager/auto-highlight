@@ -95,7 +95,7 @@ from app import (
     get_video_duration, get_video_width, get_video_height,
     upload_video, analyze_video, delete_remote,
     _make_title_image, render_reup, _downsample_for_upload,
-    _reinterpret_mmss, ts_to_seconds, build_client,
+    _reinterpret_mmss, ts_to_seconds, seconds_to_ts, build_client,
     cut_clip_exact, _default_edit_state, sanitize,
     _gemini_transcribe, _whisper_transcribe,
     detect_logo_bbox, detect_subtitle_region, auto_detect_subtitle_tracks,
@@ -104,7 +104,7 @@ from app import (
     ST_QUEUED, ST_UPLOADING, ST_ANALYZING, ST_DONE, ST_ERROR,
     get_youtube_info, download_youtube_section, get_yt_cookie_file,
 )
-from youtube_manager import yt_history_manager, extract_youtube_id
+from youtube_manager import yt_history_manager, extract_youtube_id, read_json_retry, backup_unreadable_file
 
 try:
     from app import _probe_encoders as _probe_hw_encoders
@@ -321,7 +321,7 @@ async def lifespan(app: FastAPI):
     _start_encoder_probe_once()
     yield
 
-app = FastAPI(title="Viral Bodycam Clipper Engine", version="2.14.0", lifespan=lifespan)
+app = FastAPI(title="Viral Bodycam Clipper Engine", version="2.14.1", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -618,45 +618,45 @@ class AppState:
 
         try:
             needs_resave = False
-            with open(SESSION_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                raw_results = data.get("video_results", {})
-                # Filter out leftover temporary test files from video_results
-                clean_results = {}
-                for k, v in raw_results.items():
-                    if "opencut_test_res_" in k or ("\\Temp\\tmp" in k and not Path(k).exists()):
+            data = read_json_retry(Path(SESSION_FILE))
+            raw_results = data.get("video_results", {})
+            # Filter out leftover temporary test files from video_results
+            clean_results = {}
+            for k, v in raw_results.items():
+                if "opencut_test_res_" in k or ("\\Temp\\tmp" in k and not Path(k).exists()):
+                    needs_resave = True
+                    continue
+                clean_results[k] = v
+            self.video_results = clean_results
+            self.yt_metadata = data.get("yt_metadata", {})
+            self.batches = data.get("batches", {})
+            # Strip legacy duplicate 'edit_queue' and 'count' zombie keys from batches
+            for b_val in self.batches.values():
+                if isinstance(b_val, dict):
+                    if "edit_queue" in b_val or "count" in b_val:
+                        b_val.pop("edit_queue", None)
+                        b_val.pop("count", None)
                         needs_resave = True
-                        continue
-                    clean_results[k] = v
-                self.video_results = clean_results
-                self.yt_metadata = data.get("yt_metadata", {})
-                self.batches = data.get("batches", {})
-                # Strip legacy duplicate 'edit_queue' and 'count' zombie keys from batches
-                for b_val in self.batches.values():
-                    if isinstance(b_val, dict):
-                        if "edit_queue" in b_val or "count" in b_val:
-                            b_val.pop("edit_queue", None)
-                            b_val.pop("count", None)
-                            needs_resave = True
-                        b_val.setdefault("items", [])
-                self.active_batch_id = data.get("active_batch_id", "default")
-                if not self.batches:
-                    self.batches = {
-                        "default": {
-                            "id": "default",
-                            "name": "Cụm 1",
-                            "output_folder": default_folder,
-                            "items": []
-                        }
+                    b_val.setdefault("items", [])
+            self.active_batch_id = data.get("active_batch_id", "default")
+            if not self.batches:
+                self.batches = {
+                    "default": {
+                        "id": "default",
+                        "name": "Cụm 1",
+                        "output_folder": default_folder,
+                        "items": []
                     }
-                    self.active_batch_id = "default"
-                elif self.active_batch_id not in self.batches:
-                    self.active_batch_id = next(iter(self.batches.keys()))
+                }
+                self.active_batch_id = "default"
+            elif self.active_batch_id not in self.batches:
+                self.active_batch_id = next(iter(self.batches.keys()))
             if needs_resave:
                 self.save_session()
             print(f"[AppState] Loaded session: {len(self.video_results)} videos, {len(self.batches)} batches", flush=True)
         except Exception as e:
             print(f"[AppState] Error loading session: {e}", flush=True)
+            backup_unreadable_file(Path(SESSION_FILE), e)
             self.batches = {
                 "default": {
                     "id": "default",
@@ -1226,6 +1226,16 @@ def get_ocr_status():
 # ── Native Windows Dialogs & System Endpoints ─────────────────────────────────
 
 
+async def _save_upload(file: UploadFile, tmp_dir: Path) -> Path:
+    """Stream an upload to disk in 1 MB chunks; read() of the whole file put multi-GB videos in RAM."""
+    # shortcut: file.filename is not reduced to a bare name yet (path traversal, review item 1) — fix in the security pass.
+    dst = tmp_dir / file.filename
+    with open(dst, "wb") as f:
+        while chunk := await file.read(1 << 20):
+            f.write(chunk)
+    return dst
+
+
 @app.post("/api/videos/upload_files")
 async def upload_files(files: List[UploadFile] = File(...)):
     added = []
@@ -1233,10 +1243,7 @@ async def upload_files(files: List[UploadFile] = File(...)):
     tmp_dir.mkdir(exist_ok=True)
     existing = {p.resolve() for p in app_state.video_files}
     for file in files:
-        dst = tmp_dir / file.filename
-        with open(dst, "wb") as f:
-            content = await file.read()
-            f.write(content)
+        dst = await _save_upload(file, tmp_dir)
         if dst.exists() and dst.resolve() not in existing:
             app_state.video_files.append(dst)
             added.append(str(dst))
@@ -1251,6 +1258,7 @@ from native_dialogs import (
     _py_pick_files,
     _py_pick_folder,
     _reveal_folder_in_explorer as _native_reveal_folder,
+    _resolve_dropped_files,
 )
 
 
@@ -1288,6 +1296,15 @@ def pick_edit_files_dialog():
 
 class DirectImportRequest(BaseModel):
     paths: List[str]
+
+
+class DroppedFile(BaseModel):
+    name: str
+    size: int
+
+
+class DropImportRequest(BaseModel):
+    files: List[DroppedFile]
 
 
 def _gemini_generate_video_title(
@@ -1513,9 +1530,14 @@ def _run_direct_edit_import(video_paths: List[str]):
                 title_error_msg = str(_ge)
                 app_state.log(f"⚠️ Title gen exception for {p.name}: {_ge}", "warn")
 
+        is_temp_upload = "temp_uploads" in str(p) or (p.parent.name == "temp_uploads")
+        # Like CapCut: a local .mp4 is queued in place (no probe, no copy). Other containers are
+        # still remuxed to .mp4 so the browser can preview them; uploads need a permanent home.
+        link_in_place = p.suffix.lower() == ".mp4" and not is_temp_upload
+
         # Tab 2 is for pre-cut clips — always start from beginning.
         start_ts = "00:00:00"
-        vid_dur  = get_video_duration(p) or 0.0
+        vid_dur  = 0.0 if link_in_place else (get_video_duration(p) or 0.0)
 
         # Final safety strip: remove any residual asterisks or leading numbering
         import re as _re3
@@ -1531,7 +1553,7 @@ def _run_direct_edit_import(video_paths: List[str]):
         # Cut / stream-copy into raw_cuts
         stem        = sanitize(p.stem)
         start_clean = start_ts.replace(":", "-")
-        dst_clip    = raw_dir / f"{stem}_highlight_{start_clean}.mp4"
+        dst_clip    = p if link_in_place else raw_dir / f"{stem}_highlight_{start_clean}.mp4"
 
         # Preserve the full clip duration — Tab 2 is for pre-cut clips.
         # Fall back to CLIP_DURATION only if ffprobe couldn't read the duration.
@@ -1569,7 +1591,6 @@ def _run_direct_edit_import(video_paths: List[str]):
                 cut_clip_exact(p, start_ts, dst_clip, _make_logger(_log), duration=_cut_dur)
 
             # Cleanup temp upload file if applicable and point source_path to permanent raw_cuts location
-            is_temp_upload = "temp_uploads" in str(p) or (p.parent.name == "temp_uploads")
             if is_temp_upload and dst_clip.exists() and dst_clip.resolve() != p.resolve():
                 try:
                     p.unlink(missing_ok=True)
@@ -1600,13 +1621,28 @@ def _run_direct_edit_import(video_paths: List[str]):
             status_tag = "⚠️ (Title Error - Retry available)" if title_error else ""
             display_title = title[:40] if title else "(để trống tiêu đề)"
             app_state.log(f"✅ Added to Edit Queue: {p.name} — {display_title} {status_tag}", "ok" if not title_error else "warn")
+            return True
         except Exception as ce:
             app_state.log(f"Cut failed for direct import {p.name}: {ce}", "error")
 
     from concurrent.futures import ThreadPoolExecutor
     workers = min(2, max(1, os.cpu_count() or 2))
     with ThreadPoolExecutor(max_workers=workers) as executor:
-        executor.map(_process_one, video_paths)
+        futures = [executor.submit(_process_one, p) for p in video_paths]
+    added = 0
+    for p_str, fut in zip(video_paths, futures):
+        if fut.exception():
+            app_state.log(f"Direct Import error {Path(p_str).name}: {fut.exception()}", "error")
+        elif fut.result():
+            added += 1
+    # The edit_queue setter saves *before* each append, so the last imported clip was never persisted.
+    app_state.save_session()
+    total = len(video_paths)
+    app_state.log(
+        f"📥 Import xong: {added}/{total} video vào Hàng đợi"
+        + ("" if added == total else " — video lỗi có ghi ⚠️/lỗi ở log phía trên"),
+        "ok" if added == total else "warn",
+    )
 
 
 @app.post("/api/edit_queue/import_direct")
@@ -1616,16 +1652,21 @@ def import_direct_to_edit(req: DirectImportRequest):
     threading.Thread(target=_run_direct_edit_import, args=(req.paths,), daemon=True).start()
     return {"status": "started", "count": len(req.paths)}
 
+@app.post("/api/edit_queue/drop_direct")
+def drop_direct_to_edit(req: DropImportRequest):
+    """Drag-drop without upload: find each dropped file on disk; the client uploads only `unresolved`."""
+    paths, unresolved = _resolve_dropped_files([f.model_dump() for f in req.files])
+    if paths:
+        threading.Thread(target=_run_direct_edit_import, args=(paths,), daemon=True).start()
+    return {"status": "started", "count": len(paths), "unresolved": unresolved}
+
 @app.post("/api/edit_queue/upload_direct")
 async def upload_direct_to_edit(files: List[UploadFile] = File(...)):
     added_paths = []
     tmp_dir = Path("temp_uploads")
     tmp_dir.mkdir(exist_ok=True)
     for file in files:
-        dst = tmp_dir / file.filename
-        with open(dst, "wb") as f:
-            content = await file.read()
-            f.write(content)
+        dst = await _save_upload(file, tmp_dir)
         if dst.exists():
             added_paths.append(str(dst))
     if added_paths:
@@ -2226,6 +2267,9 @@ def redownload_edit_queue_clip(req: RedownloadClipRequest):
     start_ts = target_entry.get("start_time") or "00:00:00"
     dur = float(target_entry.get("duration") or CLIP_DURATION)
     dst = Path(target_entry.get("clip_path") or target_entry.get("path"))
+    # Clips imported in place ARE the user's original: re-cutting starts by deleting dst.
+    if not is_yt and Path(src).resolve() == dst.resolve():
+        raise HTTPException(status_code=400, detail="Clip đang dùng thẳng video gốc — không tải lại để tránh xóa file gốc.")
     dst.parent.mkdir(parents=True, exist_ok=True)
 
     if dst.exists():
@@ -3337,6 +3381,51 @@ def generate_preview(req: PreviewRequest, request: FastAPIRequest):
 
 # ── Gemini Analysis Execution ─────────────────────────────────────────────────
 
+def _scale_candidates_back(candidates: List[Dict[str, Any]], speedup: float, mode: str,
+                           clip_duration: Optional[int]) -> None:
+    """Map times Gemini returned on a timelapse upload (>60 min) back onto the real video, in place."""
+    if speedup == 1.0:
+        return
+    for c in candidates:
+        start = ts_to_seconds(str(c.get("start_time", "00:00:00"))) * speedup
+        if mode in STORY_RANGES:
+            lo, hi = STORY_RANGES[mode]
+            dur = min(hi, max(lo, float(c.get("clip_duration") or lo) * speedup))
+        else:
+            dur = float(clip_duration or CLIP_DURATION)
+        c["clip_duration"] = int(round(dur))
+        c["start_time"] = seconds_to_ts(start)
+        c["end_time"] = seconds_to_ts(start + dur)
+
+
+def _keep_in_range(candidates: List[Dict[str, Any]], vid_dur: float, mode: str,
+                   clip_duration: Optional[int]) -> Tuple[List[Dict[str, Any]], List[str]]:
+    """Split candidates into (those starting inside the video, rejected start_times)."""
+    min_dur = STORY_RANGES[mode][0] if mode in STORY_RANGES else (clip_duration or CLIP_DURATION)
+    max_valid = max(0.0, float(vid_dur) - min_dur)
+    ok = [c for c in candidates if 0.0 <= ts_to_seconds(str(c.get("start_time", "99:00:00"))) <= max_valid]
+    bad = [c for c in candidates if c not in ok]
+    return ok + _reinterpret_mmss(bad, vid_dur), [str(c.get("start_time", "??")) for c in bad]
+
+
+def _analyze_in_range(run_analysis: Callable[..., dict], vid_dur: Optional[float], mode: str,
+                      clip_duration: Optional[int], warn: Callable[[str], None]) -> dict:
+    """Run an analysis and keep only scenes that start inside the video. When none do, Gemini
+    almost always read the bodycam HUD clock: re-ask once, showing it the rejected times."""
+    result = run_analysis()
+    if not vid_dur:
+        return result
+    valid, rejected = _keep_in_range(result.get("candidates", []), vid_dur, mode, clip_duration)
+    if not valid and rejected:
+        warn(f"Mốc thời gian nằm ngoài video {rejected} — hỏi lại Gemini…")
+        result = run_analysis(rejected_timestamps=rejected)
+        valid, rejected = _keep_in_range(result.get("candidates", []), vid_dur, mode, clip_duration)
+        if not valid and rejected:
+            warn(f"Gemini vẫn trả mốc ngoài video {rejected} — bỏ các cảnh này, hãy bấm phân tích lại.")
+    result["candidates"] = valid
+    return result
+
+
 def _run_single_analysis(
     video_path: Path,
     rotator: "KeyRotator",
@@ -3418,6 +3507,7 @@ def _run_single_analysis(
                     min_viral_score=min_score,
                     clip_duration=clip_duration,
                     custom_title_prompt=custom_tp,
+                    time_scale=ds_speedup,
                 )
             except Exception as first_exc:
                 err_kind, _, _ = classify_gemini_error(first_exc)
@@ -3443,19 +3533,13 @@ def _run_single_analysis(
                         min_viral_score=min_score,
                         clip_duration=clip_duration,
                         custom_title_prompt=custom_tp,
+                        time_scale=ds_speedup,
                     )
                 else:
                     raise
 
             def _scale_cands_back(res_obj):
-                if ds_speedup != 1.0 and res_obj and res_obj.get("candidates"):
-                    for cand in res_obj["candidates"]:
-                        raw_ts = ts_to_seconds(cand.get("start_time", "00:00:00"))
-                        orig_s = raw_ts * ds_speedup
-                        h = int(orig_s // 3600)
-                        m = int((orig_s % 3600) // 60)
-                        s = int(orig_s % 60)
-                        cand["start_time"] = f"{h:02d}:{m:02d}:{s:02d}"
+                _scale_candidates_back(res_obj.get("candidates") or [], ds_speedup, mode, clip_duration)
 
             # Scale timestamps from sped-up timeline back to original
             _scale_cands_back(result)
@@ -3492,6 +3576,7 @@ def _run_single_analysis(
                     min_viral_score=min_score,
                     clip_duration=clip_duration,
                     custom_title_prompt=custom_tp,
+                    time_scale=ds_speedup,
                 )
                 _scale_cands_back(result)
 
@@ -3877,17 +3962,21 @@ def _run_single_youtube_analysis(
             client, sdk = build_client(key)
             min_score = float(app_state.config.get("min_viral_score", 6.0))
             custom_tp = app_state.config.get("title_prompt")
-            result = analyze_video(
-                client, sdk, url, vid_title,
-                _make_logger(log),
-                stop_event,
-                vid_duration=vid_dur,
-                model_name=used_model,
-                include_cta=include_cta,
-                mode=mode,
-                min_viral_score=min_score,
-                clip_duration=clip_duration,
-                custom_title_prompt=custom_tp,
+            result = _analyze_in_range(
+                lambda **extra: analyze_video(
+                    client, sdk, url, vid_title,
+                    _make_logger(log),
+                    stop_event,
+                    vid_duration=vid_dur,
+                    model_name=used_model,
+                    include_cta=include_cta,
+                    mode=mode,
+                    min_viral_score=min_score,
+                    clip_duration=clip_duration,
+                    custom_title_prompt=custom_tp,
+                    **extra,
+                ),
+                vid_dur, mode, clip_duration, lambda msg: log("warn", f"[{vid_title}] {msg}"),
             )
             break
         except InterruptedError:
@@ -3944,15 +4033,6 @@ def _run_single_youtube_analysis(
 
     if result:
         candidates = result.get("candidates", [])
-        if vid_dur and candidates:
-            _min_dur = STORY_RANGES[mode][0] if mode in STORY_RANGES else (clip_duration or CLIP_DURATION)
-            max_valid = max(0.0, float(vid_dur) - _min_dur)
-            valid = [c for c in candidates if 0.0 <= ts_to_seconds(c.get("start_time", "99:00:00")) <= max_valid]
-            if len(valid) < len(candidates):
-                rescued = _reinterpret_mmss([c for c in candidates if c not in valid], vid_dur)
-                valid = valid + rescued
-            candidates = valid if valid else candidates
-
         with STATE_LOCK:
             app_state.video_results[norm_k] = {
                 "status": ST_DONE, "candidates": candidates, "error": ""

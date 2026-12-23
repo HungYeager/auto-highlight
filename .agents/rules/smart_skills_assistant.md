@@ -1,3 +1,8 @@
+---
+trigger: always_on
+description: Quy tắc tự động kích hoạt kỹ năng (Skills) dựa trên ngữ cảnh ngôn ngữ tự nhiên của người dùng
+---
+
 # Quy tắc Tự động Kích hoạt Kỹ năng (Smart Skills Assistant Rule)
 
 Người dùng KHÔNG CẦN phải nhớ tên kỹ năng (skills) hay câu lệnh kỹ thuật. 

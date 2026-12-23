@@ -1,3 +1,8 @@
+---
+trigger: always_on
+description: Quy tắc đóng gói và phát hành bản độc lập (.exe / .zip) cho máy Windows sạch
+---
+
 # Quy tắc Đóng gói và Phát hành (Packaging & Release Rule)
 
 Mỗi khi người dùng yêu cầu đóng gói, build hoặc xuất bản phát hành (.exe) để đem sang máy khác sử dụng:

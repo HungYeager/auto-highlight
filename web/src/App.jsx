@@ -3135,13 +3135,26 @@ const addFiles = async () => {
     const videoFiles = files.filter(f => /\.(mp4|mkv|mov|avi|ts)$/i.test(f.name));
     if (!videoFiles.length) { notify('Vui lòng kéo thả file video hợp lệ (.mp4, .mkv, .mov, .avi, .ts).', 'warning'); return; }
 
+    // Like CapCut: files found on disk (dragged from Explorer) are used in place; only the rest are uploaded.
+    let rest = videoFiles;
+    try {
+      const res = await post('/edit_queue/drop_direct', { files: videoFiles.map(f => ({ name: f.name, size: f.size })) });
+      const data = res.ok ? await res.json() : {};
+      if (Array.isArray(data.unresolved)) {
+        const missing = new Set(data.unresolved);
+        rest = videoFiles.filter(f => missing.has(f.name));
+      }
+      if (data.count) notify(`⚡ Đã thêm ${data.count} video (dùng file gốc — đừng xóa/di chuyển file gốc)`, 'success');
+    } catch { /* older backend or network error: upload everything */ }
+    if (!rest.length) return;
+
     const formData = new FormData();
-    videoFiles.forEach(f => formData.append('files', f));
+    rest.forEach(f => formData.append('files', f));
     try {
       if (config.direct_import_gen_title !== false) {
-        notify(`✨ Đang thêm trực tiếp: Gemini AI đang tạo tiêu đề cho ${videoFiles.length} video… Clip sẽ xuất hiện trong Hàng đợi sau giây lát.`, 'info');
+        notify(`✨ Đang thêm trực tiếp: Gemini AI đang tạo tiêu đề cho ${rest.length} video… Clip sẽ xuất hiện trong Hàng đợi sau giây lát.`, 'info');
       } else {
-        notify(`✨ Đang thêm trực tiếp ${videoFiles.length} video vào Hàng đợi (để trống tiêu đề)…`, 'info');
+        notify(`✨ Đang thêm trực tiếp ${rest.length} video vào Hàng đợi (để trống tiêu đề)…`, 'info');
       }
       await fetch(`${API}/edit_queue/upload_direct`, { method: 'POST', body: formData });
     } catch (err) { notify(`Lỗi import: ${err}`, 'error'); }
@@ -4966,7 +4979,7 @@ return (
           </div>
           <div className="flex items-baseline gap-2 min-w-0">
             <span className="text-sm font-bold text-slate-100 tracking-tight truncate">OpenCut Bodycam Studio</span>
-            <span className="text-[11px] text-slate-400 font-mono tabular-nums shrink-0">v{updateStatus?.local_version || '2.14.0'}</span>
+            <span className="text-[11px] text-slate-400 font-mono tabular-nums shrink-0">v{updateStatus?.local_version || '2.14.1'}</span>
           </div>
           <button
             type="button"

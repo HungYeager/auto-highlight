@@ -9,7 +9,9 @@ import re
 import sys
 import json
 import csv
+import shutil
 import threading
+import time
 import unicodedata
 from datetime import datetime
 from pathlib import Path
@@ -101,6 +103,30 @@ def extract_youtube_id(url_or_id: str) -> Optional[str]:
     return None
 
 
+def read_json_retry(path: Path, attempts: int = 10, delay: float = 0.5) -> Any:
+    """json.load, retrying while the file is locked: OneDrive sync and antivirus scans hold it for seconds."""
+    for i in range(attempts):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except OSError:
+            if i == attempts - 1:
+                raise
+            time.sleep(delay)
+
+
+def backup_unreadable_file(path: Path, reason: Exception) -> None:
+    """Copy a state file we could not read aside before the caller starts empty:
+    its next save would otherwise overwrite the only copy."""
+    path = Path(path)
+    dst = path.with_name(f"{path.name}.broken-{datetime.now():%Y%m%d-%H%M%S}")
+    try:
+        shutil.copy2(path, dst)
+        print(f"[state] Could not read {path.name} ({reason}); kept a copy at {dst}", flush=True)
+    except OSError as e:
+        print(f"[state] Could not read {path.name} ({reason}) and could not back it up ({e})", flush=True)
+
+
 def _resolve_default_storage_path() -> Path:
     """Store youtube_history.json beside OpenCutStudio.exe when frozen (never inside PyInstaller _MEIPASS)."""
     if getattr(sys, "frozen", False):
@@ -126,8 +152,7 @@ class YouTubeHistoryManager:
         with self.lock:
             if self.storage_path.exists():
                 try:
-                    with open(self.storage_path, "r", encoding="utf-8") as f:
-                        data = json.load(f)
+                    data = read_json_retry(self.storage_path)
                     self.by_yt_id: Dict[str, Dict[str, Any]] = data.get("by_yt_id", {})
                     self.by_code: Dict[str, str] = data.get("by_code", {})
                     self.daily_counters: Dict[str, int] = data.get("daily_counters", {})
@@ -142,6 +167,7 @@ class YouTubeHistoryManager:
                     return
                 except Exception as e:
                     print(f"[YouTubeHistoryManager] Error reading {self.storage_path}: {e}")
+                    backup_unreadable_file(self.storage_path, e)
             self.by_yt_id = {}
             self.by_code = {}
             self.daily_counters = {}

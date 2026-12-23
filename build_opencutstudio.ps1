@@ -13,7 +13,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
 $APP_NAME  = "OpenCutStudio"
-$VERSION   = "2.14.0"
+$VERSION   = "2.14.1"
 if (Test-Path "version.json") {
     try {
         $vJson = Get-Content "version.json" -Raw | ConvertFrom-Json

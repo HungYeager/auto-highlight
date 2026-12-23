@@ -10,6 +10,7 @@ Unit tests for:
 import os
 import shutil
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch, MagicMock
@@ -312,10 +313,64 @@ class TestRawCutsBatchResilience(unittest.TestCase):
             self.assertEqual(data3["total"], 4)
             mock_run_force.assert_called_once()
 
-    def test_direct_import_fast_stream_copy(self):
-        """Test that direct import avoids heavy re-encoding for full videos."""
+    def test_direct_import_links_mp4_without_copy(self):
+        """Like CapCut: a local .mp4 is queued in place — no ffprobe, no copy, original is the clip."""
         from server import _run_direct_edit_import
-        dummy_video = Path(self.temp_dir) / "direct_vid.mp4"
+        vids = []
+        for i in range(50):
+            v = Path(self.temp_dir) / f"cop_{i:02d}.mp4"
+            v.write_bytes(b"dummy")
+            vids.append(v)
+
+        with patch.dict(app_state.config, {"direct_import_gen_title": False}), \
+             patch("server.app_state.get_current_output_folder", return_value=str(self.out_dir)), \
+             patch("server.get_video_duration") as mock_dur, \
+             patch("server.subprocess.run") as mock_run, \
+             patch("server.cut_clip_exact") as mock_cut:
+            t0 = time.perf_counter()
+            _run_direct_edit_import([str(v) for v in vids])
+            elapsed = time.perf_counter() - t0
+
+        mock_run.assert_not_called()
+        mock_cut.assert_not_called()
+        mock_dur.assert_not_called()
+        self.assertLess(elapsed, 1.0)
+        with STATE_LOCK:
+            by_path = {e["clip_path"]: e for e in app_state.edit_queue}
+        for v in vids:
+            self.assertIn(str(v), by_path)
+            self.assertEqual(by_path[str(v)]["source_path"], str(v))
+            self.assertEqual(v.read_bytes(), b"dummy")
+
+    def test_redownload_refuses_linked_original(self):
+        """Redownload deletes the clip file first — it must never do that to a user's original video."""
+        orig = Path(self.temp_dir) / "my_original.mp4"
+        orig.write_bytes(b"precious")
+        with STATE_LOCK:
+            app_state.edit_queue = [{"clip_path": str(orig), "path": str(orig), "name": orig.name,
+                                     "source_path": str(orig), "state": {}}]
+        res = self.client.post("/api/edit_queue/redownload", json={"clip_path": str(orig)})
+        self.assertEqual(res.status_code, 400)
+        self.assertEqual(orig.read_bytes(), b"precious")
+
+    def test_drop_direct_imports_found_files_and_returns_unresolved(self):
+        """Drag-drop sends only {name,size}; files found on disk are imported, the rest come back for upload."""
+        found = Path(self.temp_dir) / "dragged.mp4"
+        found.write_bytes(b"x" * 10)
+        with patch("native_dialogs._explorer_drop_candidates", return_value=[self.temp_dir]), \
+             patch("server._run_direct_edit_import") as mock_import:
+            res = self.client.post("/api/edit_queue/drop_direct", json={"files": [
+                {"name": "dragged.mp4", "size": 10}, {"name": "from_zalo.mp4", "size": 5}]})
+            time.sleep(0.2)  # import runs on a daemon thread
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.json()["count"], 1)
+        self.assertEqual(res.json()["unresolved"], ["from_zalo.mp4"])
+        mock_import.assert_called_once_with([str(found)])
+
+    def test_direct_import_fast_stream_copy(self):
+        """Non-.mp4 containers still get remuxed to .mp4 (browser preview) without re-encoding."""
+        from server import _run_direct_edit_import
+        dummy_video = Path(self.temp_dir) / "direct_vid.mkv"
         dummy_video.write_bytes(b"dummy_direct_content")
 
         with patch("server.get_video_duration", return_value=1282.0), \
@@ -344,6 +399,32 @@ class TestRawCutsBatchResilience(unittest.TestCase):
             with STATE_LOCK:
                 matches = [e for e in app_state.edit_queue if "direct_vid_highlight_00-00-00.mp4" in e["name"]]
                 self.assertTrue(len(matches) > 0)
+
+    def test_direct_import_persists_queue_and_reports_count(self):
+        """Imported clips must survive a restart, and the user must see how many made it."""
+        from server import _run_direct_edit_import
+        ok_vid = Path(self.temp_dir) / "ok_vid.mp4"
+        ok_vid.write_bytes(b"dummy")
+        missing = Path(self.temp_dir) / "gone.mp4"
+
+        def _fake_copy(cmd, **kwargs):
+            Path(cmd[-1]).parent.mkdir(parents=True, exist_ok=True)
+            Path(cmd[-1]).write_bytes(b"x" * 1024)
+            return MagicMock(returncode=0)
+
+        with patch.dict(app_state.config, {"direct_import_gen_title": False}), \
+             patch("server.get_video_duration", return_value=200.0), \
+             patch("server.app_state.get_current_output_folder", return_value=str(self.out_dir)), \
+             patch("server.subprocess.run", side_effect=_fake_copy), \
+             patch.object(app_state, "save_session") as mock_save, \
+             patch.object(app_state, "log") as mock_log:
+            saved = []
+            mock_save.side_effect = lambda: saved.append({e.get("name") for e in app_state.edit_queue})
+            _run_direct_edit_import([str(ok_vid), str(missing)])
+
+        self.assertIn("ok_vid.mp4", saved[-1], "last save must include the last imported clip")
+        msgs = [c.args[0] for c in mock_log.call_args_list]
+        self.assertTrue(any("1/2" in m for m in msgs), msgs)
 
     def test_cut_clip_exact_dynamic_timeout(self):
         """Test that cut_clip_exact uses dynamic timeout proportional to duration."""

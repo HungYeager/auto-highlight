@@ -182,6 +182,45 @@ class TestExportSpeedOptimizations(unittest.TestCase):
         self.assertIn("boxblur=luma_radius=6", fc)
         self.assertNotIn("luma_radius=25", fc)
 
+    def test_fullframe_16x9_skips_hidden_blur_bg(self):
+        """1280x720 source in a 16:9 canvas covers every pixel, so the blurred bg is wasted work."""
+        def capture_fc(state):
+            dst = self.tmp_root / "out_fill_check.mp4"
+            captured = []
+
+            def fake_render(**kwargs):
+                cmd = kwargs["cmd"]
+                captured.append(Path(cmd[cmd.index("-filter_complex_script") + 1]).read_text(encoding="utf-8"))
+                dst.write_bytes(b"\x00" * 1024)
+                return 0
+
+            with patch("app._run_ffmpeg_render", side_effect=fake_render):
+                app.render_reup(
+                    self.clip, dst, "", False, None, DummyLog(),
+                    edit_state={"bg_type": "blur", "change_md5": False, "frame": "16:9", **state},
+                    render_cfg={"width": 1920, "height": 1080, "vcodec": "libx264", "acodec": "aac", "crf": 23, "preset": "ultrafast"},
+                )
+            return captured[0]
+
+        self.assertNotIn("boxblur", capture_fc({}))
+        self.assertIn("boxblur", capture_fc({"micro_rotate": True}))   # rotated corners expose the bg
+        self.assertIn("boxblur", capture_fc({"video_h_scale": 0.8}))   # bars above/below show the bg
+        self.assertIn("boxblur", capture_fc({"video_y": 40}))          # shifted fg uncovers a strip
+
+    def test_fullframe_skip_is_pixel_identical(self):
+        st = {"bg_type": "blur", "change_md5": False, "frame": "16:9"}
+        cfg = {"width": 1920, "height": 1080, "vcodec": "libx264", "acodec": "aac", "crf": 23, "preset": "ultrafast"}
+        fast, slow = self.tmp_root / "fill_fast.mp4", self.tmp_root / "fill_slow.mp4"
+        app.render_reup(self.clip, fast, "", False, None, DummyLog(), edit_state=st, render_cfg=cfg)
+        real_probe = app._probe_media_summary
+        with patch("app._probe_media_summary", lambda p: {**real_probe(p), "probed": False}):  # forces the bg path
+            app.render_reup(self.clip, slow, "", False, None, DummyLog(), edit_state=st, render_cfg=cfg)
+        res = subprocess.run(
+            [app.FFMPEG, "-hide_banner", "-i", str(fast), "-i", str(slow), "-lavfi", "psnr", "-f", "null", "-"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+        )
+        self.assertIn("average:inf", res.stderr)
+
     def test_vignette_png_mask_and_filtergraph(self):
         vig_path = app._make_vignette_overlay_png(640, 360, 70)
         self.assertIsNotNone(vig_path)

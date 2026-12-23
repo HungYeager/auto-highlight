@@ -304,27 +304,24 @@ def analyze_yt_endpoint(req: YouTubeAnalyzeRequest):
             client, sdk = s.build_client(key)
             min_score = float(s.app_state.config.get("min_viral_score", 6.0))
             custom_tp = s.app_state.config.get("title_prompt")
-            result = s.analyze_video(
-                client, sdk, url, vid_title,
-                s._make_logger(lambda lvl, msg: s.app_state.log(msg, lvl)),
-                s.app_state.stop_event,
-                vid_duration=vid_dur,
-                model_name=used_model,
-                include_cta=include_cta,
-                mode=req.mode,
-                min_viral_score=min_score,
-                clip_duration=req.clip_duration,
-                custom_title_prompt=custom_tp,
+            result = s._analyze_in_range(
+                lambda **extra: s.analyze_video(
+                    client, sdk, url, vid_title,
+                    s._make_logger(lambda lvl, msg: s.app_state.log(msg, lvl)),
+                    s.app_state.stop_event,
+                    vid_duration=vid_dur,
+                    model_name=used_model,
+                    include_cta=include_cta,
+                    mode=req.mode,
+                    min_viral_score=min_score,
+                    clip_duration=req.clip_duration,
+                    custom_title_prompt=custom_tp,
+                    **extra,
+                ),
+                vid_dur, req.mode, req.clip_duration,
+                lambda msg: s.app_state.log(f"[{vid_title}] {msg}", "warn"),
             )
             candidates = result.get("candidates", [])
-            if vid_dur and candidates:
-                _min_dur = s.STORY_RANGES[req.mode][0] if req.mode in s.STORY_RANGES else (req.clip_duration or s.CLIP_DURATION)
-                max_valid = max(0.0, float(vid_dur) - _min_dur)
-                valid = [c for c in candidates if 0.0 <= s.ts_to_seconds(c.get("start_time", "99:00:00")) <= max_valid]
-                if len(valid) < len(candidates):
-                    rescued = s._reinterpret_mmss([c for c in candidates if c not in valid], vid_dur)
-                    valid = valid + rescued
-                candidates = valid if valid else candidates
 
             s.app_state.log(f"✅ Gemini analysis complete for: {vid_title} ({len(candidates)} highlights found)", "ok")
             default_pfx = "Đ" if s.app_state.config.get("naming_mode") == "dong" else "COP"

@@ -367,6 +367,8 @@ def _run_queue_export_inner(
             seq_index=eff_seq,
         )
         dst = video_dir / target_name
+        if dst.resolve() == clip_path.resolve():  # clip queued in place from this export folder: ffmpeg -y would overwrite its own input
+            dst = dst.with_name(f"{dst.stem}_reup{dst.suffix}")
         s.app_state.export_progress["current"] = f"Rendering {dst.name}..."
 
         tmp_overlay = None
@@ -442,6 +444,7 @@ def _run_queue_export_inner(
             is_mem_err = any(err_sig in str(e).lower() for err_sig in [
                 "cannot allocate memory", "-12", "4294967284", "out of memory",
                 "resource temporarily unavailable", "conversion failed", "oom",
+                "ffmpeg stalled",  # GPU hang (driver reset) — the sequential retry pass usually succeeds
             ])
             if not is_retry and not s.app_state.export_cancel_event.is_set() and is_mem_err:
                 s.app_state.log(f"⚠️ Render quá tải bộ đệm/VRAM cho {dst.name}. Đã xếp vào hàng đợi Tự động Retry...", "warn")

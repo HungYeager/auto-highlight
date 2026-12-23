@@ -430,3 +430,66 @@ def _reveal_folder_in_explorer(folder_path: str, log_fn: Optional[Callable[[str,
 
     return target
 
+
+
+def _explorer_drop_candidates() -> list[str]:
+    """Where a browser drop most likely came from (the browser hides real paths): files selected in
+    open Explorer windows, those windows' folders, then Desktop and Downloads."""
+    if sys.platform != "win32":
+        return []
+    ps_code = (
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n"
+        "$sh = New-Object -ComObject Shell.Application\n"
+        "foreach ($w in $sh.Windows()) { try {\n"
+        "  foreach ($i in $w.Document.SelectedItems()) { [Console]::WriteLine($i.Path) }\n"
+        "  [Console]::WriteLine($w.Document.Folder.Self.Path)\n"
+        "} catch {} }\n"
+        "[Console]::WriteLine([Environment]::GetFolderPath('Desktop'))\n"
+        "try { [Console]::WriteLine($sh.NameSpace('shell:Downloads').Self.Path) } catch {}\n"
+    )
+    try:
+        enc = base64.b64encode(ps_code.encode("utf-16le")).decode("ascii")
+        res = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-STA", "-EncodedCommand", enc],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        return [l.strip() for l in (res.stdout or "").splitlines() if l.strip()]
+    except Exception as e:
+        print(f"[drop] Explorer query failed: {e}")
+        return []
+
+
+def _resolve_dropped_files(meta: list) -> tuple[list[str], list[str]]:
+    """Map dropped {name, size} to real paths by exact file name + byte size.
+    Returns (paths, unresolved_names); unresolved files still go through the upload path."""
+    sel_files: Dict[str, List[Path]] = {}
+    dirs: List[Path] = []
+    for c in map(Path, _explorer_drop_candidates()):
+        try:
+            if c.is_file():
+                sel_files.setdefault(unicodedata.normalize("NFC", c.name), []).append(c)
+            elif c.is_dir():
+                dirs.append(c)
+        except OSError:
+            continue
+
+    paths: List[str] = []
+    unresolved: List[str] = []
+    for m in meta:
+        name, size = str(m.get("name") or ""), m.get("size")
+        hit = None
+        # A bare file name only: anything with a separator/drive could point outside the candidates.
+        if name and Path(name).name == name and "\\" not in name and name not in (".", ".."):
+            for c in sel_files.get(unicodedata.normalize("NFC", name), []) + [d / name for d in dirs]:
+                try:
+                    if c.is_file() and c.stat().st_size == size:
+                        hit = c
+                        break
+                except OSError:
+                    continue
+        if hit:
+            paths.append(str(hit))
+        else:
+            unresolved.append(name)
+    return paths, unresolved
