@@ -321,7 +321,7 @@ async def lifespan(app: FastAPI):
     _start_encoder_probe_once()
     yield
 
-app = FastAPI(title="Viral Bodycam Clipper Engine", version="2.14.1", lifespan=lifespan)
+app = FastAPI(title="Viral Bodycam Clipper Engine", version="2.14.2", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,

@@ -365,6 +365,82 @@ class TestBulkCutProgressAndStop(unittest.TestCase):
         self.assertEqual(payload["added_count"], 0)
         self.assertEqual(len(app_state.edit_queue), 0)
 
+    def test_download_youtube_section_uses_ipv4_proxy_and_clean_403_error(self):
+        import os
+        import app as core_app
+        import socket
+
+        # 1. Proxy security guards: reject non-80/443 port and loopback/private IPv4 (SSRF protection)
+        proxy = core_app._LocalIPv4ConnectProxy()
+        try:
+            def _send_connect(target: str) -> bytes:
+                with socket.create_connection(("127.0.0.1", proxy.port), timeout=5) as s:
+                    s.sendall(f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n".encode("latin1"))
+                    return s.recv(1024)
+
+            self.assertIn(b"403 Forbidden", _send_connect("example.com:22"))
+            self.assertIn(b"403 Forbidden", _send_connect("127.0.0.1:443"))
+            self.assertIn(b"403 Forbidden", _send_connect("192.168.1.1:443"))
+        finally:
+            proxy.close()
+
+        # 2. ANSI stripping + friendly HTTP 403 message + nocolor + external_downloader_args
+        out_p = Path(self.temp_dir) / "yt_403.mp4"
+        seen_opts = []
+
+        class _FakeYDL403:
+            def __init__(self, opts):
+                seen_opts.append(dict(opts))
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+            def download(self, urls):
+                raise RuntimeError("\x1b[0;31mERROR:\x1b[0m ffmpeg exited with code 3436169992")
+
+        fake_yt_dlp = types.ModuleType("yt_dlp")
+        fake_yt_dlp.YoutubeDL = _FakeYDL403
+        fake_yt_dlp.utils = types.SimpleNamespace(
+            DownloadCancelled=type("DownloadCancelled", (Exception,), {}),
+            download_range_func=lambda _c, r: r,
+        )
+        env_clean = {k: v for k, v in os.environ.items() if k.lower() not in ("http_proxy", "https_proxy")}
+        with patch.dict(os.environ, env_clean, clear=True), \
+             patch.dict(sys.modules, {"yt_dlp": fake_yt_dlp}), \
+             patch("app.time.sleep", return_value=None):
+            with self.assertRaises(RuntimeError) as ctx:
+                download_youtube_section(
+                    url="https://www.youtube.com/watch?v=JOe0RCzVL7U",
+                    start_time="00:00:10",
+                    end_time="00:00:20",
+                    output_path=str(out_p),
+                )
+
+        self.assertGreaterEqual(len(seen_opts), 1)
+        first = seen_opts[0]
+        self.assertTrue(first.get("nocolor"))
+        self.assertEqual(first.get("source_address"), "0.0.0.0")
+        ext_args = first.get("external_downloader_args", {}).get("ffmpeg_i", [])
+        self.assertEqual(len(ext_args), 2)
+        self.assertEqual(ext_args[0], "-http_proxy")
+        self.assertTrue(ext_args[1].startswith("http://127.0.0.1:"))
+
+        # Native OS-family fallback (last attempt) strips both source_address and external_downloader_args
+        last = seen_opts[-1]
+        self.assertNotIn("source_address", last)
+        self.assertNotIn("external_downloader_args", last)
+
+        err_text = str(ctx.exception)
+        self.assertNotIn("\x1b", err_text)
+        self.assertIn("403", err_text)
+
+        # 3. Respect user-configured HTTPS_PROXY (never override)
+        with patch.dict(os.environ, {"HTTPS_PROXY": "http://10.0.0.1:8080"}, clear=False):
+            self.assertIsNone(core_app._get_ipv4_ffmpeg_proxy_url())
+
 
 if __name__ == "__main__":
     unittest.main()

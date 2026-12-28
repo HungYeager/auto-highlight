@@ -2076,6 +2076,170 @@ def get_youtube_info(url: str, cookies_browser: Optional[str] = None, cookie_fil
         raise RuntimeError(err_msg) from e
 
 
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
+def _strip_ansi(text: str) -> str:
+    """Remove ANSI color escape sequences (e.g. from yt-dlp error strings)."""
+    return _ANSI_ESCAPE_RE.sub("", str(text or "")).strip()
+
+
+class _LocalIPv4ConnectProxy:
+    """Loopback-only HTTP CONNECT tunnel forcing FFmpeg onto IPv4 to match yt-dlp source_address='0.0.0.0'."""
+
+    def __init__(self) -> None:
+        import socket
+        self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._sock.bind(("127.0.0.1", 0))
+        self.port = int(self._sock.getsockname()[1])
+        self._sock.listen(64)
+        self._stop = False
+        self._thread = threading.Thread(target=self._accept_loop, daemon=True, name="yt-ipv4-proxy")
+        self._thread.start()
+
+    @property
+    def url(self) -> str:
+        return f"http://127.0.0.1:{self.port}"
+
+    def is_alive(self) -> bool:
+        return (not self._stop) and self._thread.is_alive()
+
+    def _accept_loop(self) -> None:
+        while not self._stop:
+            try:
+                cli, _ = self._sock.accept()
+            except OSError:
+                break
+            threading.Thread(target=self._handle_client, args=(cli,), daemon=True).start()
+
+    @staticmethod
+    def _is_public_ipv4(ip_str: str) -> bool:
+        import ipaddress
+        try:
+            addr = ipaddress.ip_address(ip_str)
+        except ValueError:
+            return False
+        if addr.version != 4:
+            return False
+        return not (
+            addr.is_private
+            or addr.is_loopback
+            or addr.is_link_local
+            or addr.is_multicast
+            or addr.is_reserved
+            or addr.is_unspecified
+        )
+
+    def _handle_client(self, cli) -> None:
+        import select
+        import socket
+        rem = None
+        try:
+            cli.settimeout(15)
+            buf = b""
+            while b"\r\n\r\n" not in buf and len(buf) < 16384:
+                chunk = cli.recv(4096)
+                if not chunk:
+                    return
+                buf += chunk
+            first_line = buf.split(b"\r\n", 1)[0].decode("latin1", errors="replace")
+            parts = first_line.split()
+            if len(parts) < 2 or parts[0].upper() != "CONNECT":
+                cli.sendall(b"HTTP/1.1 405 Method Not Allowed\r\n\r\n")
+                return
+            host_port = parts[1]
+            if ":" not in host_port:
+                cli.sendall(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+                return
+            host, port_s = host_port.rsplit(":", 1)
+            host = host.strip("[]")
+            try:
+                port = int(port_s)
+            except ValueError:
+                cli.sendall(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+                return
+            if port not in (80, 443):
+                cli.sendall(b"HTTP/1.1 403 Forbidden\r\n\r\n")
+                return
+            infos = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM)
+            public_addrs = [info[4] for info in infos if self._is_public_ipv4(info[4][0])]
+            if not public_addrs:
+                cli.sendall(b"HTTP/1.1 403 Forbidden\r\n\r\n")
+                return
+            last_err = None
+            for sockaddr in public_addrs:
+                cand = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                try:
+                    cand.settimeout(15)
+                    cand.connect(sockaddr)
+                    rem = cand
+                    break
+                except OSError as exc:
+                    last_err = exc
+                    try:
+                        cand.close()
+                    except OSError:
+                        pass
+            if rem is None:
+                cli.sendall(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
+                _ = last_err
+                return
+            cli.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            cli.settimeout(None)
+            rem.settimeout(None)
+            pair = [cli, rem]
+            while not self._stop:
+                readable, _, _ = select.select(pair, [], [], 60)
+                if not readable:
+                    break
+                for src in readable:
+                    data = src.recv(65536)
+                    if not data:
+                        return
+                    (rem if src is cli else cli).sendall(data)
+        except Exception:
+            try:
+                cli.sendall(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
+            except Exception:
+                pass
+        finally:
+            for s_obj in (cli, rem):
+                if s_obj is not None:
+                    try:
+                        s_obj.close()
+                    except OSError:
+                        pass
+
+    def close(self) -> None:
+        self._stop = True
+        try:
+            self._sock.close()
+        except OSError:
+            pass
+
+
+_IPV4_PROXY_LOCK = threading.Lock()
+_IPV4_PROXY_INSTANCE: Optional[_LocalIPv4ConnectProxy] = None
+
+
+def _get_ipv4_ffmpeg_proxy_url() -> Optional[str]:
+    """Return loopback IPv4 CONNECT proxy URL unless user already configured an HTTP/HTTPS proxy."""
+    import atexit
+    if any(os.environ.get(k) for k in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy")):
+        return None
+    global _IPV4_PROXY_INSTANCE
+    with _IPV4_PROXY_LOCK:
+        if _IPV4_PROXY_INSTANCE is None or not _IPV4_PROXY_INSTANCE.is_alive():
+            try:
+                proxy = _LocalIPv4ConnectProxy()
+                _IPV4_PROXY_INSTANCE = proxy
+                atexit.register(proxy.close)
+            except OSError:
+                return None
+        return _IPV4_PROXY_INSTANCE.url
+
+
 def download_youtube_section(
     url: str,
     start_time: str,
@@ -2187,11 +2351,18 @@ def download_youtube_section(
         'outtmpl': str(out_p),
         'quiet': True,
         'no_warnings': True,
+        'nocolor': True,
         'retries': 10,
         'fragment_retries': 10,
         'source_address': '0.0.0.0',  # Force IPv4 against Windows IPv6 connection reset drops
         'socket_timeout': 30,
     }
+    # Force FFmpeg onto IPv4 too so YouTube CDN doesn't return 403 (3436169992) on IPv4-signed URLs
+    ipv4_proxy_url = _get_ipv4_ffmpeg_proxy_url()
+    if ipv4_proxy_url:
+        ydl_opts['external_downloader_args'] = {
+            'ffmpeg_i': ['-http_proxy', ipv4_proxy_url],
+        }
     if cancel_event is not None:
         def _cancel_progress_hook(_d: dict) -> None:
             if cancel_event.is_set():
@@ -2311,7 +2482,7 @@ def download_youtube_section(
         if isinstance(e, InterruptedError) or (cancel_event is not None and cancel_event.is_set()):
             _cleanup_partial_files()
             raise InterruptedError("Đã dừng tải clip theo yêu cầu.") from e
-        err_msg = str(e)
+        err_msg = _strip_ansi(str(e))
         is_age_err = any(w in err_msg.lower() for w in ["age-restricted", "confirm your age", "age restricted"])
         # Nếu cookie bị lỗi hoặc session cookie hỏng (và KHÔNG PHẢI video 18+) -> Thử lại không dùng cookie
         if ('cookiefile' in ydl_opts or 'cookiesfrombrowser' in ydl_opts) and not is_age_err:
@@ -2331,7 +2502,7 @@ def download_youtube_section(
                 if cancel_event is not None and cancel_event.is_set():
                     _cleanup_partial_files()
                     raise InterruptedError("Đã dừng tải clip theo yêu cầu.") from e_retry
-                err_msg = str(e_retry)
+                err_msg = _strip_ansi(str(e_retry))
 
         if cancel_event is not None and cancel_event.is_set():
             _cleanup_partial_files()
@@ -2356,9 +2527,35 @@ def download_youtube_section(
             if cancel_event is not None and cancel_event.is_set():
                 _cleanup_partial_files()
                 raise InterruptedError("Đã dừng tải clip theo yêu cầu.") from e_fb
-            err_msg = str(e_fb)
+            err_msg = _strip_ansi(str(e_fb))
 
-        is_network_err = any(k in err_msg.lower() for k in [
+        # Fallback 3: IPv6-only networks where forcing IPv4 fails — let OS pick matching family for both
+        err_low = err_msg.lower()
+        if any(sig in err_low for sig in ("3436169992", "-858797304", "403 forbidden", "network is unreachable", "cannot assign requested address")):
+            ydl_opts_native = dict(ydl_opts_fallback)
+            ydl_opts_native.pop('source_address', None)
+            ydl_opts_native.pop('external_downloader_args', None)
+            try:
+                if _safe_run_download(ydl_opts_native, max_tries=1):
+                    if out_p.exists() and out_p.stat().st_size >= MIN_VALID_CLIP_BYTES:
+                        return str(out_p.resolve())
+            except InterruptedError:
+                _cleanup_partial_files()
+                raise
+            except Exception as e_nat:
+                if cancel_event is not None and cancel_event.is_set():
+                    _cleanup_partial_files()
+                    raise InterruptedError("Đã dừng tải clip theo yêu cầu.") from e_nat
+                err_msg = _strip_ansi(str(e_nat))
+
+        err_low = err_msg.lower()
+        if any(sig in err_low for sig in ("3436169992", "-858797304", "403 forbidden")):
+            raise RuntimeError(
+                "YouTube chặn tải đoạn video (HTTP 403 Forbidden — FFmpeg 3436169992). "
+                "Vui lòng thử lại hoặc nạp cookies.txt mới từ trình duyệt!"
+            ) from e
+
+        is_network_err = any(k in err_low for k in [
             "connection reset", "timed out", "timeout", "remote end closed",
             "network is unreachable", "no route to host", "temporary failure in name resolution",
             "getaddrinfo failed", "connection refused", "broken pipe", "failed to establish a new connection"

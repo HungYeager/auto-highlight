@@ -30,7 +30,7 @@ function SupportModal({
 
         <div className="text-center space-y-1">
           <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-indigo-500/15 border border-indigo-500/30 text-indigo-300 text-[11px] font-semibold uppercase tracking-wider">
-            OpenCut Bodycam Studio v{localVersion || '2.14.0'}
+            OpenCut Bodycam Studio v{localVersion || '2.14.2'}
           </span>
           <h3 className="text-base font-bold text-white pt-1">
             Bản quyền của Nguyễn Phú Hưng

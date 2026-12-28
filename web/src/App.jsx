@@ -4979,7 +4979,7 @@ return (
           </div>
           <div className="flex items-baseline gap-2 min-w-0">
             <span className="text-sm font-bold text-slate-100 tracking-tight truncate">OpenCut Bodycam Studio</span>
-            <span className="text-[11px] text-slate-400 font-mono tabular-nums shrink-0">v{updateStatus?.local_version || '2.14.1'}</span>
+            <span className="text-[11px] text-slate-400 font-mono tabular-nums shrink-0">v{updateStatus?.local_version || '2.14.2'}</span>
           </div>
           <button
             type="button"
